@@ -65,7 +65,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "type_text".into(),
-        description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
+        description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
             \n\
             Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
             When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent.".into(),
@@ -534,8 +534,15 @@ impl Tool for TypeTextTool {
                 } else {
                     note
                 };
+                let commit_unproven =
+                    uncommitted_binding_target(element_ptr, target_is_web_content);
+                let commit_note = if commit_unproven {
+                    " The app takes this field's value at end-of-edit, which type_text does not deliver: press Tab or Return, or use set_value."
+                } else {
+                    ""
+                };
                 ToolResult::text(format!(
-                    "{mark} {char_count} char(s){detail}.{note}{}",
+                    "{mark} {char_count} char(s){detail}.{note}{commit_note}{}",
                     changes.result_suffix()
                 ))
                 .with_structured({
@@ -550,6 +557,11 @@ impl Tool for TypeTextTool {
                         "verified": verified,
                         "effect": if verified { "confirmed" } else { "unverifiable" },
                     });
+                    if commit_unproven {
+                        s["committed"] = serde_json::json!(
+                            cua_driver_contract::ActionCommit::Unproven.as_wire()
+                        );
+                    }
                     if let Some(delivered_chars) = delivered_chars {
                         s["delivered_chars"] = serde_json::json!(delivered_chars);
                     }
@@ -810,6 +822,22 @@ fn synthesis_refusal_result(
         )
     };
     ToolResult::error(message).with_structured(structured)
+}
+
+fn uncommitted_binding_target(
+    element_ptr: Option<(usize, Option<usize>)>,
+    web_content: bool,
+) -> bool {
+    if web_content {
+        return false;
+    }
+    let Some((ptr, _)) = element_ptr else {
+        return false;
+    };
+    let element = ptr as AXUIElementRef;
+    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    let subrole = unsafe { copy_string_attr(element, "AXSubrole") }.unwrap_or_default();
+    super::set_value::is_binding_target_role(&role, &subrole)
 }
 
 fn path_has_untrusted_web_readback(path: &str) -> bool {
@@ -1176,14 +1204,14 @@ pub(super) fn target_in_web_area(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WebAreaClassification {
+pub(super) enum WebAreaClassification {
     WebContent,
     NonWebContent,
     Incomplete,
     WindowFocusUnavailable,
 }
 
-fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
+pub(super) fn web_readback_is_untrusted(classification: WebAreaClassification) -> bool {
     matches!(
         classification,
         WebAreaClassification::WebContent | WebAreaClassification::WindowFocusUnavailable
@@ -1194,7 +1222,7 @@ fn electron_background_ax_ancestry_is_unsafe(classification: WebAreaClassificati
     !matches!(classification, WebAreaClassification::NonWebContent)
 }
 
-fn classify_target_web_area(
+pub(super) fn classify_target_web_area(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
     window_id: Option<u32>,
@@ -1998,6 +2026,27 @@ fn type_text_in_key_window(
         }
     }
 
+    // LibreOffice aborts inside its own accessibility insert
+    // (`ImpEditEngine::ImpInsertText`) when an `AXSelectedText` write replaces
+    // a selection in an edit field such as Calc's formula-bar input line, and
+    // now and then on a plain insert (#7552). Keys posted to its window edit
+    // the same field safely (#7186), so the AX write is skipped there.
+    let ax_insert_safe = ax_target.is_none()
+        || ax_selected_text_insert_is_safe(crate::input::pointer_toolkit::detect(pid));
+    let ax_target = match ax_target {
+        Some((element, owns, _)) if !ax_insert_safe => {
+            if owns {
+                unsafe { CFRelease(element as _) };
+            }
+            tracing::debug!(
+                "type_text: pid {pid} is LibreOffice (VCL); skipping the AXSelectedText \
+                 insert, which aborts it (#7552)"
+            );
+            None
+        }
+        target => target,
+    };
+
     let mut ax_attempt = AxAttempt::NotAttempted;
     if let Some((element, owns, idx_opt)) = ax_target {
         let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
@@ -2485,6 +2534,15 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
     Some(format!("{head}{body}{tail}"))
 }
 
+/// Whether an `AXSelectedText` write is safe for an app built on `toolkit`.
+/// LibreOffice's VCL aborts in `ImpEditEngine::ImpInsertText` on such a write
+/// (#7552), so it takes typed keys instead.
+fn ax_selected_text_insert_is_safe(
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+) -> bool {
+    toolkit != Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
+}
+
 pub(super) fn is_text_input_role(role: &str) -> bool {
     matches!(
         role,
@@ -2702,6 +2760,16 @@ mod tests {
             Some("❯ git status\n❯ git status"),
             "git status"
         ));
+    }
+
+    #[test]
+    fn libreoffice_never_takes_an_ax_selected_text_insert() {
+        use super::ax_selected_text_insert_is_safe as safe;
+        use crate::input::pointer_toolkit::PointerReadingToolkit;
+        assert!(!safe(Some(PointerReadingToolkit::Vcl)));
+        assert!(safe(None));
+        assert!(safe(Some(PointerReadingToolkit::Tk)));
+        assert!(safe(Some(PointerReadingToolkit::GdkQuartz)));
     }
 
     #[test]

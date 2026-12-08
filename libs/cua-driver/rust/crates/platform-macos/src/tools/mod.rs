@@ -19,6 +19,7 @@ mod launch_app;
 mod list_apps;
 mod list_windows;
 mod menu_equivalent;
+mod menu_raise;
 mod press_key;
 mod right_click;
 mod scroll;
@@ -661,12 +662,26 @@ pub(crate) async fn acquire_key_scope(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope(pid, Some(wid))).await {
-        Ok(Ok(scope)) => Ok(scope),
-        Ok(Err(_)) if crate::input::skylight::windowserver_connection_invalid() => {
+    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+        Ok(scope) => scope,
+        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not prepare the key window for pid {pid}: {error}"
+        ))),
+    }
+}
+
+/// Blocking [`acquire_key_scope`] for a background window, for callers that
+/// already run off the runtime.
+pub(crate) fn key_scope_or_refusal(
+    pid: i32,
+    wid: u32,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    match key_scope(pid, Some(wid)) {
+        Ok(scope) => Ok(scope),
+        Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Ok(Err(reason)) => Err(background_refusal_result(
+        Err(reason) => Err(background_refusal_result(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
@@ -675,9 +690,6 @@ pub(crate) async fn acquire_key_scope(
                 advice: Some("foreground"),
             },
         )),
-        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "Could not prepare the key window for pid {pid}: {error}"
-        ))),
     }
 }
 
@@ -698,10 +710,13 @@ pub(crate) async fn refuse_point_under_own_popup(
     .await
     .ok()
     .flatten();
-    match cover {
-        Some(cover) => Err(own_popup_refusal(pid, window_id, x, y, &cover)),
-        None => Ok(()),
-    }
+    let Some(cover) = cover else {
+        return Ok(());
+    };
+    // The popup's own id may resolve to no AXWindow; name the window whose
+    // tree holds its items (#7672).
+    let host = crate::ax::popup_host::popup_host_window_bounded(pid, cover.window_id).await;
+    Err(own_popup_refusal(pid, window_id, x, y, &cover, host))
 }
 
 fn own_popup_refusal(
@@ -710,19 +725,17 @@ fn own_popup_refusal(
     x: f64,
     y: f64,
     cover: &crate::windows::WindowDescription,
+    cover_host_window: Option<u32>,
 ) -> cua_driver_core::protocol::ToolResult {
+    let snapshot_window = cover_host_window.unwrap_or(cover.window_id);
     let hint = format!(
         "A popup or menu of this app (window {}) covers that point, so a background click \
          would land on window {window_id} under it. Click its item by element_token from \
-         get_window_state, dismiss it, or use delivery_mode:\"foreground\".",
+         get_window_state with window_id {snapshot_window}, dismiss it, or use \
+         delivery_mode:\"foreground\".",
         cover.window_id
     );
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "Background pointer press refused at screen ({x:.1}, {y:.1}): window {} of pid {pid} \
-         is drawn over window {window_id} there. {hint}",
-        cover.window_id
-    ))
-    .with_structured(serde_json::json!({
+    let mut structured = serde_json::json!({
         "code": "target_occluded",
         "effect": "refused",
         "pid": pid,
@@ -738,7 +751,74 @@ fn own_popup_refusal(
         },
         "screen_point": [x, y],
         "hint": hint,
-    }))
+    });
+    if let Some(host) = cover_host_window {
+        structured["covering_ax_host_window"] = serde_json::json!(host);
+    }
+    cua_driver_core::protocol::ToolResult::error(format!(
+        "Background pointer press refused at screen ({x:.1}, {y:.1}): window {} of pid {pid} \
+         is drawn over window {window_id} there. {hint}",
+        cover.window_id
+    ))
+    .with_structured(structured)
+}
+
+#[cfg(test)]
+mod own_popup_refusal_tests {
+    use super::own_popup_refusal;
+
+    fn menu() -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id: 501,
+            pid: 11,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 300.,
+                y: 200.,
+                width: 240.,
+                height: 400.,
+            },
+            layer: 101,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    fn structured(result: &cua_driver_core::protocol::ToolResult) -> serde_json::Value {
+        result
+            .structured_content
+            .clone()
+            .expect("structured refusal")
+    }
+
+    /// #7672: the hint names the window whose tree holds the popup's items,
+    /// not the popup's own id, which resolves to an empty tree.
+    #[test]
+    fn the_hint_names_the_window_whose_tree_holds_the_popup() {
+        let result = own_popup_refusal(11, 77, 400., 300., &menu(), Some(77));
+        let structured = structured(&result);
+        assert_eq!(structured["code"], "target_occluded");
+        assert_eq!(structured["covering_window"], 501);
+        assert_eq!(structured["covering_ax_host_window"], 77);
+        let hint = structured["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains("get_window_state with window_id 77,"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn without_a_host_the_hint_names_the_popup() {
+        let result = own_popup_refusal(11, 77, 400., 300., &menu(), None);
+        let structured = structured(&result);
+        assert!(structured.get("covering_ax_host_window").is_none());
+        let hint = structured["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains("get_window_state with window_id 501,"),
+            "{hint}"
+        );
+    }
 }
 
 /// Refusal code when the addressed window cannot be confirmed as the app's
@@ -1401,6 +1481,10 @@ pub fn register_all(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
+    // Bound every accessibility request this process makes, including ones
+    // from elements no caller sets a timeout on, so one blocked app cannot
+    // hold a tool for the system's longer default.
+    crate::ax::responsiveness::install_default_messaging_timeout();
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1657,6 +1741,7 @@ mod open_menu_refusal_tests {
             element,
             screen_locked,
             locked_on_screen_siblings: None,
+            app_unresponsive: false,
         }
     }
 
