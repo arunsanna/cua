@@ -67,7 +67,7 @@ fn def() -> &'static ToolDef {
         name: "type_text".into(),
         description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
             \n\
-            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab use the `page` tool. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
+            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab the text is sent but never confirmed: check the screenshot, or use `browser_type` (after `get_browser_state`), `set_value` on the field, or `press_key`. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
             When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent.".into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -513,8 +513,10 @@ impl Tool for TypeTextTool {
                         "The pixel-focus rung already ran, so do not repeat it; verify the \
                          result via the screenshot."
                     } else {
-                        "For a browser tab use the `page` tool (it drives the DOM); for an \
-                         embedded web view, re-type with the px form (x,y)."
+                        "Nothing confirmed that the text landed: check the screenshot before \
+                         relying on it. For a browser tab use `browser_type` (it drives the \
+                         DOM), `set_value` on the field, or `press_key`; for an embedded web \
+                         view, re-type with the px form (x,y)."
                     };
                     (
                         "📨 Sent (unverified)",
@@ -583,16 +585,13 @@ impl Tool for TypeTextTool {
                                 )),
                                 Some("page") => Some((
                                     "page",
-                                    "Browser web content — AXValue read-back cannot prove \
-                                 that the DOM observed the input (and AX type_text on a \
-                                 contenteditable is racy). Drive the tab's DOM with the \
-                                 `page` tool: execute_javascript + el.value/innerText for a \
-                                 plain input; for a rich-text contenteditable \
-                                 (Draft.js/Lexical/Slate-style editors can silently discard \
-                                 a one-shot DOM write on their next render) try insert_text \
-                                 first (one CDP call, cheap), then type_keystrokes if that \
-                                 also gets discarded (real per-character keyboard events, \
-                                 slower but most durable). Or confirm via the screenshot.",
+                                    "Browser web content: nothing confirmed that the DOM \
+                                 observed the input (AXValue read-back cannot prove it, and AX \
+                                 type_text on a contenteditable is racy). Check the screenshot. To \
+                                 be sure, drive the tab's DOM with get_browser_state then \
+                                 browser_type (rich-text editors that discard a one-shot write \
+                                 take its real key events), or write a plain input with \
+                                 set_value, or send keys with press_key.",
                                 )),
                                 _ => None,
                             };
@@ -1148,6 +1147,25 @@ fn typed_progress(
     }
 }
 
+/// Read-back verification for the `AXSelectedText` write. An insert at an
+/// empty selection that leaves the value exactly as it was inserted nothing,
+/// even when the value already contains the text: Chromium contenteditables
+/// accept the write without applying it, and a field that already held the
+/// piece elsewhere would otherwise read as complete and skip the key rung.
+/// A non-empty selection replaced by equal text is a legitimate no-op, so it
+/// keeps the substring verdict, as does an unreadable selection.
+fn ax_insert_progress(
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    selection_was_empty: bool,
+) -> TypedProgress {
+    if selection_was_empty && !text.is_empty() && before.is_some() && before == after {
+        return TypedProgress::Unchanged;
+    }
+    typed_progress(before, after, text, None)
+}
+
 /// Read the focused/target field's `AXValue`, for before/after read-back.
 /// Re-fetches the focused element each call when no explicit element is given
 /// (cheap, and focus is stable across our own keystrokes).
@@ -1336,6 +1354,28 @@ pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
 }
 
+/// Longest text sent as one key pair per character (about 20 ms each, so 40 s): a longer text keeps the
+/// batched Unicode path, whose cost does not grow per character, as before.
+const REAL_KEY_MAX_CHARS: usize = 2000;
+
+/// Whether the CGEvent rung sends each character as its real key code (see
+/// `type_text_while_keys`): only a Chromium browser in the background (no foreground settle) with no
+/// exact-window key loop. A foreground delivery, an Electron app (whose bundle is not a browser's), a
+/// terminal and every other app keep the Unicode payload.
+fn sends_real_key_codes(
+    settle_ms: u64,
+    is_terminal_target: bool,
+    exact_keys_window: Option<u32>,
+    bundle_id: &str,
+    chars: usize,
+) -> bool {
+    settle_ms == 0
+        && chars <= REAL_KEY_MAX_CHARS
+        && !is_terminal_target
+        && exact_keys_window.is_none()
+        && is_chromium_identity(bundle_id)
+}
+
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
     bundle_id
         .to_ascii_lowercase()
@@ -1436,10 +1476,22 @@ fn cgevent_type_verified(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     // Every key press first checks that no sibling window holds the focus; a
     // send stopped that way returns how many characters it posted.
+    // A Chromium browser in the background drops Unicode-payload keys on key
+    // code 0 but takes real key codes (see `type_text_while_keys`).
+    let real_keys = sends_real_key_codes(
+        settle_ms,
+        is_terminal_target,
+        exact_keys_window,
+        &bundle_id_of(pid),
+        text.chars().count(),
+    );
     let send = |text: &str, delay_ms: u64| match exact_keys_window {
         Some(wid) => crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
             !crate::input::skylight::sibling_window_focused(pid, wid)
         }),
+        None if real_keys => {
+            crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
+        }
         None => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
             .map(|()| text.chars().count()),
     };
@@ -2074,6 +2126,8 @@ fn type_text_in_key_window(
                     let (location, length) = unsafe { selected_range(element)? };
                     replace_utf16_range(value, location, length, body)
                 });
+        let selection_was_empty =
+            unsafe { selected_range(element) }.is_some_and(|(_, length)| length == 0);
         let err = unsafe { set_string_attr(element, "AXSelectedText", ax_text) };
         // Classify the atomic write before considering synthesis. Complete AX
         // delivery returns immediately. Partial delivery is surfaced as such
@@ -2082,11 +2136,11 @@ fn type_text_in_key_window(
         // safely and unreadable AX state is reported as indeterminate.
         let after = unsafe { copy_string_attr(element, "AXValue") };
         let ax_progress = if err == kAXErrorSuccess {
-            Some(typed_progress(
+            Some(ax_insert_progress(
                 before.as_deref(),
                 after.as_deref(),
                 ax_text,
-                None,
+                selection_was_empty,
             ))
         } else {
             None
@@ -2832,6 +2886,42 @@ mod tests {
         assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
     }
 
+    /// `page` is read-only now: a browser tab's typing is steered to the tools that write.
+    #[test]
+    fn the_description_steers_a_browser_tab_to_the_tools_that_write() {
+        let description = &super::def().description;
+        assert!(!description.contains("`page` tool"), "{description}");
+        for tool in ["browser_type", "set_value", "press_key"] {
+            assert!(description.contains(tool), "{tool}: {description}");
+        }
+    }
+
+    #[test]
+    fn only_a_background_chromium_browser_gets_real_key_codes() {
+        let chrome = "com.google.Chrome";
+        assert!(super::sends_real_key_codes(0, false, None, chrome, 5));
+        // Foreground delivery settles after fronting: unchanged.
+        assert!(!super::sends_real_key_codes(250, false, None, chrome, 5));
+        // The exact-window key loop and terminals keep their own paths.
+        assert!(!super::sends_real_key_codes(0, false, Some(7), chrome, 5));
+        assert!(!super::sends_real_key_codes(0, true, None, chrome, 5));
+        // A very long text keeps the batched Unicode path (its cost does not grow per character).
+        assert!(super::sends_real_key_codes(0, false, None, chrome, 2000));
+        assert!(!super::sends_real_key_codes(0, false, None, chrome, 2001));
+        // Electron apps and every other app: unchanged.
+        for id in [
+            "com.github.Electron",
+            "com.microsoft.VSCode",
+            "com.tinyspeck.slackmacgap",
+            "com.apple.Safari",
+            "com.apple.TextEdit",
+            "org.mozilla.firefox",
+            "",
+        ] {
+            assert!(!super::sends_real_key_codes(0, false, None, id, 5), "{id}");
+        }
+    }
+
     #[test]
     fn browser_identities_take_the_activating_rung() {
         for id in [
@@ -3170,6 +3260,31 @@ mod tests {
                 typed_progress(before, after, text, None),
                 expected,
                 "before={before:?} after={after:?} text={text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ax_insert_that_leaves_the_value_unchanged_did_not_land() {
+        use TypedProgress::*;
+        for (before, after, text, selection_was_empty, expected) in [
+            // The field already held the piece elsewhere and the write applied
+            // nothing (a Chromium contenteditable): not complete.
+            (Some("lorem en"), Some("lorem en"), "en", true, Unchanged),
+            // A selection replaced by equal text is a legitimate no-op.
+            (Some("hi"), Some("hi"), "hi", false, Complete),
+            // An insert that landed is still complete.
+            (Some("ab en"), Some("ab en en"), "en", true, Complete),
+            (Some(""), Some("hi"), "hi", true, Complete),
+            // Without a readable before value the substring verdict stands.
+            (None, Some("ab en"), "en", true, Complete),
+            (Some("ab"), None, "en", true, Unverifiable),
+        ] {
+            assert_eq!(
+                ax_insert_progress(before, after, text, selection_was_empty),
+                expected,
+                "before={before:?} after={after:?} text={text:?} \
+                 selection_was_empty={selection_was_empty}"
             );
         }
     }
