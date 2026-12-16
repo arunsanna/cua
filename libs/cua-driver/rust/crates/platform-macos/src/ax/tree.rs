@@ -19,9 +19,11 @@ use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
+use super::web_area::WebAreaWatch;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
+use cua_driver_core::window_inspection::WebAreaObservation;
 use std::time::Instant;
 
 /// Default maximum depth for AX tree walks. Deep menus and complex web views
@@ -261,6 +263,9 @@ pub struct TreeWalkResult {
     /// application's top level (issue #4039). Diagnostic only: the walk
     /// stays empty.
     pub ax_enumeration: Option<AXEnumerationSummary>,
+    /// One entry per outermost web-document root the walk reached, in walk
+    /// order (see [`super::web_area`]).
+    pub web_areas: Vec<WebAreaObservation>,
 }
 
 /// Counts read at the application AX element by a window-scoped walk.
@@ -381,6 +386,7 @@ fn walk_tree_with_web_content(
     let mut depth_truncated = false;
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
+    let mut web_areas: Vec<WebAreaObservation> = Vec::new();
 
     unsafe {
         let app_elem = AXUIElementCreateApplication(pid);
@@ -396,6 +402,7 @@ fn walk_tree_with_web_content(
                     ax_windows_error: None,
                 }),
                 ax_enumeration: None,
+                web_areas: Vec::new(),
             };
         }
         set_messaging_timeout(app_elem);
@@ -421,6 +428,7 @@ fn walk_tree_with_web_content(
                         walk: budget.outcome(),
                         window_scope: Some(scope),
                         ax_enumeration: None,
+                        web_areas: Vec::new(),
                     };
                 }
             }
@@ -471,6 +479,7 @@ fn walk_tree_with_web_content(
                         walk,
                         window_scope: None,
                         ax_enumeration: None,
+                        web_areas: Vec::new(),
                     };
                 }
                 let walk = top_level.clone();
@@ -517,6 +526,7 @@ fn walk_tree_with_web_content(
                                     ax_windows_error: Some(kAXErrorCannotComplete),
                                 }),
                                 ax_enumeration: None,
+                                web_areas: Vec::new(),
                             };
                         }
                     }
@@ -569,6 +579,7 @@ fn walk_tree_with_web_content(
                 &mut depth_truncated,
                 max_depth,
                 include_web_content,
+                &mut web_areas,
             );
         }
 
@@ -601,6 +612,7 @@ fn walk_tree_with_web_content(
         walk,
         window_scope,
         ax_enumeration,
+        web_areas,
     }
 }
 
@@ -845,6 +857,7 @@ unsafe fn walk_element(
     depth_truncated: &mut bool,
     max_depth: usize,
     include_web_content: bool,
+    web_areas: &mut Vec<WebAreaObservation>,
 ) {
     if walk_depth > max_depth {
         *depth_truncated = true;
@@ -882,7 +895,10 @@ unsafe fn walk_element(
     // Compute in_web_content BEFORE the menu-read decision: ARIA
     // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
     // so its children must always be read inside web content.
-    let in_web_content = in_web_content || is_web_content_role(&role);
+    // Only the outermost web-document root is observed; an iframe's
+    // document is part of its subtree.
+    let web_root = !in_web_content && is_web_content_role(&role);
+    let in_web_content = in_web_content || web_root;
     if in_web_content && !include_web_content {
         return;
     }
@@ -974,6 +990,7 @@ unsafe fn walk_element(
                 depth_truncated,
                 max_depth,
                 include_web_content,
+                web_areas,
             );
             CFRelease(child as CFTypeRef);
         }
@@ -1048,6 +1065,7 @@ unsafe fn walk_element(
             budget.stop_for_app_unresponsive();
         }
         drop(attrs);
+        let watch = web_root.then(|| WebAreaWatch::start(nodes.len(), depth_truncated));
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
             budget.release(shares.of(position));
@@ -1065,8 +1083,13 @@ unsafe fn walk_element(
                 depth_truncated,
                 max_depth,
                 include_web_content,
+                web_areas,
             );
             CFRelease(child as CFTypeRef);
+        }
+        if let Some(watch) = watch {
+            let seen = watch.finish(nodes.len(), depth_truncated, child_walk_depth, max_depth);
+            web_areas.push(seen);
         }
         return;
     }
@@ -1206,6 +1229,7 @@ unsafe fn walk_element(
         budget.stop_for_app_unresponsive();
     }
     drop(attrs);
+    let watch = web_root.then(|| WebAreaWatch::start(nodes.len(), depth_truncated));
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         budget.release(shares.of(position));
@@ -1223,8 +1247,14 @@ unsafe fn walk_element(
             depth_truncated,
             max_depth,
             include_web_content,
+            web_areas,
         );
         CFRelease(child as CFTypeRef);
+    }
+    if let Some(watch) = watch {
+        let children_walk_depth = child_walk_depth(&role, walk_depth);
+        let seen = watch.finish(nodes.len(), depth_truncated, children_walk_depth, max_depth);
+        web_areas.push(seen);
     }
 }
 
