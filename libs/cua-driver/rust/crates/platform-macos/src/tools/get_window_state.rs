@@ -1037,11 +1037,21 @@ impl Tool for GetWindowStateTool {
             structured["off_space_staleness"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
-        if let Some(note) = web_content_pending_note(
+        let pending_note = web_content_pending_note(
             tree_result.is_some(),
             crate::ax::enablement::web_content_pending(pid),
-        ) {
+        );
+        if let Some(note) = pending_note {
             structured["web_content_pending"] = serde_json::json!(note);
+            content.push(Content::text(note));
+        }
+        if let Some(note) = crate::ax::web_area::empty_web_area_note(
+            tree_result.as_ref(),
+            query.as_deref(),
+            pending_note.is_some(),
+        ) {
+            use cua_driver_core::window_inspection::EMPTY_WEB_AREA_FIELD;
+            structured[EMPTY_WEB_AREA_FIELD] = serde_json::json!(note);
             content.push(Content::text(note));
         }
         cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(

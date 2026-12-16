@@ -703,6 +703,7 @@ mod tests {
                     walk: budget.outcome(),
                     window_scope: None,
                     ax_enumeration: None,
+                    web_areas: Vec::new(),
                 })?;
             }
             Ok::<_, BrowserRefusal>(())

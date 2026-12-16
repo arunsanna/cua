@@ -2321,6 +2321,7 @@ mod tests {
             walk: cua_driver_core::walk_budget::WalkBudget::nodes_only(0).outcome(),
             window_scope: Some(crate::ax::WindowScope::Matched),
             ax_enumeration: None,
+            web_areas: Vec::new(),
         }
     }
 
@@ -3014,6 +3015,7 @@ mod tests {
             ),
             window_scope: Some(crate::ax::WindowScope::Matched),
             ax_enumeration: None,
+            web_areas: Vec::new(),
         };
         assert!(
             exact_pixel_setup_checkbox(0, &truncated, 0, chrome(), false)
