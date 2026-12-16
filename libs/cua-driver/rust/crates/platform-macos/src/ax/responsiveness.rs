@@ -26,7 +26,7 @@ pub(crate) const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 
 /// How long a failed request must have waited to show the application stopped
 /// answering, rather than refusing at once: most of the messaging timeout.
-const UNRESPONSIVE_AFTER: Duration = Duration::from_millis(1_500);
+pub(crate) const UNRESPONSIVE_AFTER: Duration = Duration::from_millis(1_500);
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {

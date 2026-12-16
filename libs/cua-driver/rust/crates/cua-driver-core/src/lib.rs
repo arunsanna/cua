@@ -149,6 +149,7 @@ pub mod video;
 pub mod video_ffmpeg;
 pub mod walk_budget;
 pub mod walk_defaults;
+pub mod walk_retry;
 pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;
