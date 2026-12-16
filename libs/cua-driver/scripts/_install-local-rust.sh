@@ -568,7 +568,7 @@ if [ "$INSTALL_AUTOSTART" = true ]; then
   <key>Label</key><string>com.trycua.cua-driver-local</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$INSTALLED_BIN</string>
+    <string>$BIN_TARGET</string>
     <string>serve</string>
   </array>
   <key>RunAtLoad</key><true/>
