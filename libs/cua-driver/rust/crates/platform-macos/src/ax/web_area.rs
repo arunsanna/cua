@@ -16,6 +16,13 @@
 use super::tree::TreeWalkResult;
 use cua_driver_core::window_inspection::{self, WebAreaObservation};
 
+/// Whether a node starts a web-document root the walk observes: a web role
+/// outside any web content. An iframe's document sits inside its page's web
+/// content, so it is part of that root's subtree and not a root of its own.
+pub(crate) fn is_outermost_web_root(in_web_content: bool, is_web_role: bool) -> bool {
+    is_web_role && !in_web_content
+}
+
 /// Measures one web-document root's subtree while the walk covers it.
 ///
 /// `start` clears the walk's sticky `depth_truncated` flag so `finish` can
@@ -215,5 +222,168 @@ mod tests {
         let seen = watch.finish(4, &mut depth_truncated, 2, DEFAULT_MAX_DEPTH);
         assert!(depth_truncated);
         assert!(seen.depth_truncated_inside);
+    }
+
+    /// An AX element for [`FakeWalk`]: `row` says whether `walk_element`
+    /// would keep a row for it (an untitled, actionless `AXWebArea` keeps
+    /// none).
+    struct Fake {
+        role: &'static str,
+        row: bool,
+        children: Vec<Fake>,
+    }
+
+    fn el(role: &'static str, row: bool, children: Vec<Fake>) -> Fake {
+        Fake {
+            role,
+            row,
+            children,
+        }
+    }
+
+    /// The web-root bookkeeping of `walk_element` (`ax/tree.rs`) over a fake
+    /// tree: the depth check, the outermost-root decision, the root's own row,
+    /// then a [`WebAreaWatch`] around its children. The AX attribute reads it
+    /// skips need a live app.
+    struct FakeWalk {
+        nodes: Vec<AXNode>,
+        depth_truncated: bool,
+        web_areas: Vec<WebAreaObservation>,
+        max_depth: usize,
+    }
+
+    impl FakeWalk {
+        fn run(window: &Fake, max_depth: usize) -> TreeWalkResult {
+            let mut walk = FakeWalk {
+                nodes: Vec::new(),
+                depth_truncated: false,
+                web_areas: Vec::new(),
+                max_depth,
+            };
+            walk.element(window, 0, false);
+            TreeWalkResult {
+                tree_markdown: String::new(),
+                nodes: walk.nodes,
+                truncated: false,
+                depth_truncated: walk.depth_truncated,
+                walk: WalkBudget::nodes_only(250).outcome(),
+                window_scope: Some(crate::ax::WindowScope::Matched),
+                ax_enumeration: None,
+                web_areas: walk.web_areas,
+            }
+        }
+
+        fn element(&mut self, node: &Fake, walk_depth: usize, in_web_content: bool) {
+            if walk_depth > self.max_depth {
+                self.depth_truncated = true;
+                return;
+            }
+            let web_root = is_outermost_web_root(in_web_content, node.role == "AXWebArea");
+            let in_web_content = in_web_content || web_root;
+            if node.row {
+                self.nodes
+                    .push(row(node.role, Some("row"), walk_depth, in_web_content));
+            }
+            let watch =
+                web_root.then(|| WebAreaWatch::start(self.nodes.len(), &mut self.depth_truncated));
+            for child in &node.children {
+                self.element(child, walk_depth + 1, in_web_content);
+            }
+            if let Some(watch) = watch {
+                let seen = watch.finish(
+                    self.nodes.len(),
+                    &mut self.depth_truncated,
+                    walk_depth + 1,
+                    self.max_depth,
+                );
+                self.web_areas.push(seen);
+            }
+        }
+    }
+
+    fn safari(page: Fake) -> Fake {
+        el(
+            "AXWindow",
+            true,
+            vec![
+                el("AXToolbar", true, vec![el("AXTextField", true, vec![])]),
+                page,
+            ],
+        )
+    }
+
+    fn observed(rendered_descendants: usize) -> WebAreaObservation {
+        WebAreaObservation {
+            rendered_descendants,
+            children_within_depth: true,
+            depth_truncated_inside: false,
+        }
+    }
+
+    #[test]
+    fn a_nested_iframe_document_is_not_a_second_web_root() {
+        // Page -> group -> iframe document -> text: one root, and the
+        // iframe's text counts under it.
+        let window = safari(el(
+            "AXWebArea",
+            false,
+            vec![el(
+                "AXGroup",
+                true,
+                vec![el(
+                    "AXWebArea",
+                    false,
+                    vec![el("AXStaticText", true, vec![])],
+                )],
+            )],
+        ));
+        let tree = FakeWalk::run(&window, DEFAULT_MAX_DEPTH);
+        assert_eq!(tree.web_areas, vec![observed(2)]);
+        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+    }
+
+    #[test]
+    fn content_only_inside_an_iframe_still_counts_as_rendered() {
+        let iframe = el("AXWebArea", false, vec![el("AXStaticText", true, vec![])]);
+        let tree = FakeWalk::run(
+            &safari(el("AXWebArea", false, vec![iframe])),
+            DEFAULT_MAX_DEPTH,
+        );
+        assert_eq!(tree.web_areas, vec![observed(1)]);
+        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+    }
+
+    #[test]
+    fn an_empty_iframe_in_a_rendered_page_is_not_an_empty_observation() {
+        let page = el(
+            "AXWebArea",
+            false,
+            vec![
+                el("AXStaticText", true, vec![]),
+                el("AXWebArea", false, vec![]),
+            ],
+        );
+        let tree = FakeWalk::run(&safari(page), DEFAULT_MAX_DEPTH);
+        assert_eq!(tree.web_areas, vec![observed(1)]);
+        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+    }
+
+    #[test]
+    fn an_empty_web_area_with_no_row_of_its_own_gets_the_hint() {
+        use cua_driver_contract::{ToolOutput, WindowStateOutput};
+        use cua_driver_core::window_inspection::EMPTY_WEB_AREA_FIELD;
+
+        let tree = FakeWalk::run(&safari(el("AXWebArea", false, vec![])), DEFAULT_MAX_DEPTH);
+        let roles: Vec<&str> = tree.nodes.iter().map(|n| n.role.as_str()).collect();
+        assert_eq!(roles, ["AXWindow", "AXToolbar", "AXTextField"]);
+        assert_eq!(tree.web_areas, vec![observed(0)]);
+        let note = empty_web_area_note(Some(&tree), None, false).unwrap();
+
+        // The field get_window_state adds stays a valid window-state payload.
+        let mut structured = serde_json::json!({"pid": 42, "window_id": 7});
+        structured[EMPTY_WEB_AREA_FIELD] = serde_json::json!(note);
+        let output: WindowStateOutput = serde_json::from_value(structured).unwrap();
+        assert_eq!(output.validate(), Ok(()));
+        assert_eq!((output.pid, output.window_id), (42, 7));
     }
 }

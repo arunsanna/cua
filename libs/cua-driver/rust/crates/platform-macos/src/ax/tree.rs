@@ -897,7 +897,8 @@ unsafe fn walk_element(
     // so its children must always be read inside web content.
     // Only the outermost web-document root is observed; an iframe's
     // document is part of its subtree.
-    let web_root = !in_web_content && is_web_content_role(&role);
+    let web_root =
+        super::web_area::is_outermost_web_root(in_web_content, is_web_content_role(&role));
     let in_web_content = in_web_content || web_root;
     if in_web_content && !include_web_content {
         return;

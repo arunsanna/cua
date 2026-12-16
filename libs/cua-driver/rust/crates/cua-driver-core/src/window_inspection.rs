@@ -181,6 +181,11 @@ mod tests {
             None
         );
         assert_eq!(empty_web_area_note(&[walked(0)], false, true, false), None);
+        // One empty root does not outweigh another the walk could not see into.
+        assert_eq!(
+            empty_web_area_note(&[walked(0), beyond_depth], false, false, false),
+            None
+        );
     }
 
     #[test]
