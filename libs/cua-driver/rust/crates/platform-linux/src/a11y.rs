@@ -276,7 +276,8 @@ mod tests {
         );
     }
 
-    /// A session bus of its own, so the test touches nothing of the host's. `None` when `dbus-daemon` is not installed.
+    /// A session bus of its own, so the test touches nothing of the host's. `None` when `dbus-daemon` is not
+    /// installed or exits without printing an address (it cannot start in the Nix build sandbox).
     struct PrivateBus {
         child: std::process::Child,
         address: String,
@@ -288,17 +289,24 @@ mod tests {
             let mut child = std::process::Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address"])
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .ok()?;
             let mut address = String::new();
             std::io::BufReader::new(child.stdout.take()?)
                 .read_line(&mut address)
                 .ok()?;
-            Some(Self {
-                child,
-                address: address.trim().to_owned(),
-            })
+            let address = address.trim().to_owned();
+            if address.is_empty() {
+                let _ = child.kill();
+                let reason = child
+                    .wait_with_output()
+                    .map(|output| String::from_utf8_lossy(&output.stderr).trim().to_owned())
+                    .unwrap_or_default();
+                eprintln!("dbus-daemon printed no address: {reason}");
+                return None;
+            }
+            Some(Self { child, address })
         }
     }
 
@@ -339,7 +347,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let service = zbus::connection::Builder::address(bus.address.as_str())
-                .unwrap()
+                .unwrap_or_else(|error| panic!("dbus-daemon address {:?}: {error}", bus.address))
                 .name("org.a11y.Bus")
                 .unwrap()
                 .serve_at(
