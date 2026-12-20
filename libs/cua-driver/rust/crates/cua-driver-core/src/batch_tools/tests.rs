@@ -47,6 +47,10 @@ impl Tool for Probe {
         }
         if args["fail"] == true {
             ToolResult::error(format!("{} refused: probe asked to fail", self.def.name))
+        } else if self.def.name == "set_value" {
+            ToolResult::text("set_value done").with_structured(json!({
+                "effect":"unverifiable", "committed":"unproven", "value":"private text"
+            }))
         } else if self.def.name == "move_cursor" {
             // Its producers attach their own record; nothing guesses one.
             ToolResult::text("move_cursor done").with_action_record(
@@ -230,6 +234,31 @@ async fn every_step_but_the_last_is_paced_as_a_batched_step() {
     );
 }
 
+#[tokio::test]
+async fn an_observer_survives_one_step_batches_without_changing_the_wire_call() {
+    use crate::step_pacing::StepPacing::{Batched, Single};
+    let harness = Harness::new();
+    let args = json!({"steps":[{"press_key":{"pid":43,"window_id":7}}]});
+    crate::window_observation::with_observer(async {
+        for _ in 0..4 {
+            let result = harness.run(args.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{}", text(&result));
+            assert!(harness.last("press_key").get("post_action_wait").is_none());
+        }
+    })
+    .await;
+    let result = harness.run(args).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let actual: Vec<_> = harness
+        .pacings
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, pacing)| *pacing)
+        .collect();
+    assert_eq!(actual, [Batched, Batched, Batched, Batched, Single]);
+}
+
 /// #5617: a step names a window id above 2^53 - 1 by the decimal string the
 /// MCP boundary emitted for it; the step and the end observation of that
 /// window both run against the exact `u64`.
@@ -272,6 +301,9 @@ async fn runs_steps_in_order_and_reports_each() {
         .map(|step| step["tool"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(tools, ["set_value", "type_text", "press_key"]);
+    assert_eq!(structured["steps"][0]["committed"], "unproven");
+    assert!(structured["steps"][0].get("value").is_none());
+    assert!(structured["steps"][1].get("committed").is_none());
     assert_eq!(structured.get("observation"), None);
     assert_eq!(harness.hits("get_window_state"), 0, "no observe, no read");
 }
