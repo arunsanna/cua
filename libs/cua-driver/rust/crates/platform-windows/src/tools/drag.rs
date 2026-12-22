@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::impl_::{
     bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    ToolState,
 };
 
 async fn track_overlay_drag(
@@ -58,17 +58,11 @@ impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
-            description: "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in window-local screenshot pixels. \
-                          duration_ms (default 500) is the wall-clock budget; steps (default 20) interpolates intermediate \
-                          WM_MOUSEMOVE events along the path. Background delivery does not steal focus; delivery_mode:\"foreground\" \
-                          activates the target and refuses with foreground_unavailable, sending nothing, when another window still \
-                          covers the start point. After a zoom call, pass from_zoom=true. \
-                          Drags that start on a window caption / title bar or resize border (i.e. moving or resizing the \
-                          window itself) cannot be delivered in the background — the OS move/resize loop needs real pointer \
-                          input — so they return background_unavailable; re-issue those with delivery_mode:\"foreground\". \
-                          `modifier` holds keys from press to release in delivery_mode:\"foreground\" and scope:\"desktop\" via \
-                          SendInput. Background drags with modifiers return background_unavailable because posted messages and \
-                          pen injection cannot carry live modifier-key state.".into(),
+            description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Background \
+                title-bar moves, border resizes and modified drags return background_unavailable. \
+                Foreground activates the window and refuses with foreground_unavailable if the start is \
+                still covered. Foreground and desktop drags use SendInput to hold modifiers through \
+                release.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id for screen-absolute coordinates."},
@@ -258,9 +252,18 @@ impl Tool for DragTool {
         // the structured error so the caller retries with delivery_mode:foreground
         // (a WinUI3 Slider can also be set with the set_value tool, which uses
         // UIA RangeValuePattern and holds the contract).
+        // The refusal names the drag's own event kind (mouse_move), not the
+        // click kind the shared click/double-click gate reports.
         if delivery.is_background() {
-            if let Some(r) = winui3_background_gesture(&None, pid, hwnd, None, 1, &button).await {
-                return r;
+            let is_winui3 =
+                spawn_blocking(move || crate::input::delivery::is_winui3_target_window(hwnd))
+                    .await
+                    .unwrap_or(false);
+            if is_winui3 {
+                return crate::input::delivery::background_unavailable_error(
+                    hwnd,
+                    EventKind::MouseMove,
+                );
             }
         }
 
