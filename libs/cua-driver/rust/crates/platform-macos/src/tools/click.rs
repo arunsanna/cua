@@ -685,12 +685,17 @@ async fn wait_until_frontmost(pid: i32, budget: std::time::Duration) -> bool {
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "click".into(),
-        description: "Click a target pid. Prefer `element_token` (from get_window_state): it identifies one snapshot element, works on backgrounded, minimized or off-Space windows, and moves no cursor or focus. Use `x, y` only for canvas / video / WebGL / custom-drawn surfaces missing from the AX tree.\n\
+        description: "Use element_token from the latest AX tree for this window. For custom surfaces use visible \
+            window screenshot x/y (from_zoom:true for zoom pixels). Right-click on a token uses \
+            AXShowMenu. Middle-click uses its pixel centre. Use show_alternate_ui for supported hover \
+            controls.\n\
             \n\
-            - element_token: AX action path. Tokens are scoped to (pid, window_id) and stale once the window is snapshotted again.\n\
-            - x, y: window-local pixels of the get_window_state screenshot, sent as CGEvent mouse events. Needs a visible window. `modifier` takes cmd/shift/option/ctrl.\n\
-            \n\
-            `button` defaults to left; on the AX path \"right\" maps to AXShowMenu and \"middle\" falls back to a pixel click at the element center. `action`: press (default), show_menu, pick, confirm, cancel, open, show_alternate_ui, show_default_ui; an element listing showalternateui reveals its hover-only controls with show_alternate_ui, in the background and without the pointer. `from_zoom:true` translates zoom-image pixels after a `zoom` call. Pressing a popup button opens its menu and leaves it open until an item is chosen or it is dismissed; in the background the user's front window keeps key focus meanwhile. A press on a menu button or popup button returns once its menu is in the accessibility tree (waiting up to 1 s), so the next get_window_state lists the items. To choose an option in one call use `set_value`. In the background a web `<select>` (Chrome, Electron) is not opened, because its menu would raise the browser window: the click is refused with `select_menu_would_raise_window`; use `set_value`. Any other popup whose window sits behind another app's window is not opened in the background either (`background_unavailable`, reason `popup_menu_would_raise_window`): its menu would bring the window above the user's. A menu button (a SwiftUI `Menu`) has no `set_value` route, so it is pressed, but only once the user has stopped using the keyboard and mouse buttons for 3 s and the pointer for 0.5 s, so the frame its window rises over theirs cannot interrupt them; if they are still busy after 8 s nothing is sent and the call returns the retryable `user_busy`.".into(),
+            A popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a \
+            known choice. Background presses that would raise a web select or covered popup are \
+            refused (select_menu_would_raise_window or background_unavailable with \
+            popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of \
+            keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means \
+            nothing was sent.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             // `pid` is conditionally required — needed for window/element clicks
@@ -770,10 +775,7 @@ impl ClickTool {
         // ── Window-less screen-absolute branch (scope="desktop") ──────
         // x,y given with NO pid and NO window_id → the coordinates are TRUE
         // SCREEN pixels. This is the foreground, vision-driven desktop-scope
-        // path, the macOS peer of the Windows WindowFromPoint click. Gate on the
-        // effective scope: under "window" return a structured
-        // `desktop_scope_disabled` error (same contract as Windows) rather than
-        // silently treating window-local pixels as screen pixels.
+        // path. Require an explicit desktop target for screen coordinates.
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -784,21 +786,16 @@ impl ClickTool {
                 .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
         }
         if has_xy && !has_pid && !has_window_id {
-            // `scope` is a per-call param now (default "window"); pass
-            // scope="desktop" to enable screen-absolute clicks.
             let scope = args.str_or("scope", "window");
             if scope != "desktop" {
                 return ToolResult::error(
-                    "click: x,y given with no pid/window_id, but scope is \"window\". \
-                     Screen-absolute clicks require desktop scope. Pass scope=\"desktop\" \
-                     (and use get_desktop_state with scope=\"desktop\" to read true \
-                     screen pixels) first."
-                        .to_string(),
+                    "click requires a window target for window pixels. For screen pixels from \
+                     get_desktop_state, pass a desktop target with display_id=\"primary\".",
                 )
                 .with_structured(serde_json::json!({
                     "code": "desktop_scope_disabled",
                     "scope": scope,
-                    "suggestion": "pass scope=\"desktop\"",
+                    "suggestion": "pass target={\"kind\":\"desktop\",\"display_id\":\"primary\"}",
                 }));
             }
             let input = match parse_legacy_click_input(&args) {
