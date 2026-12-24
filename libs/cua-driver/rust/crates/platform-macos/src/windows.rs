@@ -849,12 +849,21 @@ fn modal_panel_in(windows: Vec<WindowDescription>, pid: i32) -> Option<WindowDes
 /// `AXWindows` leaves out (Terminal's alerts, arunsanna/cua#32). Accessibility
 /// can then never report it focused. False when `AXWindows` cannot be read.
 pub(crate) fn is_ax_less_modal_panel(pid: i32, window_id: u32) -> bool {
+    #[cfg(test)]
+    if (pid, window_id) == TEST_AX_LESS_PANEL {
+        return true;
+    }
     describe_window(window_id).is_some_and(|window| {
         ax_less_modal_panel_in(&window, pid, || {
             crate::ax::bindings::ax_window_ids_of_pid(pid)
         })
     })
 }
+
+/// A `(pid, window_id)` no process or window has, which
+/// [`is_ax_less_modal_panel`] accepts so tests need no real alert.
+#[cfg(test)]
+pub(crate) const TEST_AX_LESS_PANEL: (i32, u32) = (i32::MAX, u32::MAX - 1);
 
 fn ax_less_modal_panel_in(
     window: &WindowDescription,

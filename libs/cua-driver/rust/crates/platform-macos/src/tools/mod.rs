@@ -994,12 +994,29 @@ fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollow
 /// accessibility does not list.
 fn ax_less_panel_keys_refusal(window_id: u32) -> cua_driver_core::protocol::ToolResult {
     pixel_route::foreground_unavailable(
-        "focus click",
+        "keyboard input",
         window_id,
         "it is an alert or dialog that accessibility does not list, so nothing proves that keys \
-         would reach it; dismiss it with click on its button instead (same window_id and x,y, \
-         delivery_mode:\"foreground\")",
+         would reach it; dismiss it with click on its button instead (this window_id, the \
+         button's x,y and delivery_mode:\"foreground\")",
     )
+}
+
+/// [`ax_less_panel_keys_refusal`] when `window_id` is such a panel, in either
+/// delivery mode. type_text, press_key and scroll's keys ask before they
+/// activate, click or post anything: a focus click would press the panel's
+/// button, and pid-routed keys go to whatever window is key.
+pub(crate) async fn refuse_keys_to_ax_less_panel(
+    pid: i32,
+    window_id: Option<u32>,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    let wid = window_id?;
+    cua_driver_core::desktop_state::spawn_blocking(move || {
+        crate::windows::is_ax_less_modal_panel(pid, wid)
+    })
+    .await
+    .unwrap_or(false)
+    .then(|| ax_less_panel_keys_refusal(wid))
 }
 
 /// Keep an existing selection when the exact target already has focus.
@@ -1018,18 +1035,6 @@ pub(crate) async fn focus_by_pixel(
     let os = backend::Native {
         state: state.clone(),
     };
-    // The click would press the panel's button, and the keys after it would go
-    // to whatever window is key next.
-    if let Some(wid) = window_id.filter(|_| foreground) {
-        let ax_less = cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::windows::is_ax_less_modal_panel(pid, wid)
-        })
-        .await
-        .unwrap_or(false);
-        if ax_less {
-            return Err(ax_less_panel_keys_refusal(wid));
-        }
-    }
     if let Some(wid) = window_id {
         if let Some(lease) = mutation_lease {
             let (gate_element, gate_action) = match target {
@@ -1237,6 +1242,45 @@ mod pixel_focus_refusal_tests {
         assert!(text.contains("window 13978"), "{text}");
         assert!(text.contains("dismiss it with click"), "{text}");
         assert!(text.contains("delivery_mode:\"foreground\""), "{text}");
+    }
+
+    /// arunsanna/cua#32: the keys are refused with and without x,y. Were the
+    /// refusal missing, each call would still stop before any key: press_key on
+    /// the dead pid, type_text on its synthesis budget or the unread screenshot.
+    #[tokio::test]
+    async fn keys_to_an_ax_less_panel_are_refused_before_delivery() {
+        use cua_driver_core::os_backend::Operation;
+        let state = Arc::new(ToolState::new(false, true, None));
+        let (pid, wid) = crate::windows::TEST_AX_LESS_PANEL;
+        let expected = serde_json::to_value(ax_less_panel_keys_refusal(wid)).unwrap();
+        for delivery_mode in ["foreground", "background"] {
+            for point in [None, Some((12, 34))] {
+                for (operation, mut args) in [
+                    (
+                        Operation::TypeText,
+                        serde_json::json!({ "text": "a".repeat(1000), "delay_ms": 200 }),
+                    ),
+                    (Operation::PressKey, serde_json::json!({ "key": "return" })),
+                ] {
+                    args["pid"] = pid.into();
+                    args["window_id"] = wid.into();
+                    args["delivery_mode"] = delivery_mode.into();
+                    args["session"] = "ax-less-panel-keys".into();
+                    if let Some((x, y)) = point {
+                        args["x"] = x.into();
+                        args["y"] = y.into();
+                    }
+                    let call = format!("{args}");
+                    let actual = state.tool(operation).invoke(args).await;
+                    assert_eq!(serde_json::to_value(actual).unwrap(), expected, "{call}");
+                }
+            }
+        }
+        // A window that is not such a panel, or no window, is not refused here.
+        assert!(refuse_keys_to_ax_less_panel(pid, Some(wid - 1))
+            .await
+            .is_none());
+        assert!(refuse_keys_to_ax_less_panel(pid, None).await.is_none());
     }
 
     #[tokio::test]

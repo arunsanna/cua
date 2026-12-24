@@ -1058,8 +1058,9 @@ fn ax_window_unresolved_escalation(host_window_id: Option<u32>, modal_panel: boo
         None if modal_panel => format!(
             "{refused} It is an alert or dialog that accessibility does not list, and it blocks \
              the app until it is dismissed: call click with this window_id, the x,y of its \
-             button in this screenshot and delivery_mode:\"foreground\". press_key and \
-             type_text to it are refused, because nothing proves the keys would reach it."
+             button in this screenshot and delivery_mode:\"foreground\". Only a click by x,y \
+             reaches it: press_key and type_text to it are refused, with or without x,y, \
+             because nothing proves the keys would reach it."
         ),
         None => format!(
             "{refused} Re-snapshot after the app settles, or act with \
@@ -1428,6 +1429,7 @@ mod window_scope_contract_tests {
             "{reason}"
         );
         assert!(reason.contains("delivery_mode:\"foreground\""), "{reason}");
+        assert!(reason.contains("Only a click by x,y"), "{reason}");
         assert!(reason.contains("press_key and type_text"), "{reason}");
         assert!(!reason.contains("Re-snapshot"), "{reason}");
         // A popup whose elements another window holds keeps that route.

@@ -142,6 +142,9 @@ impl super::backend::Native {
         ) {
             return error;
         }
+        if let Some(refusal) = super::refuse_keys_to_ax_less_panel(pid, window_id).await {
+            return refusal;
+        }
 
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of

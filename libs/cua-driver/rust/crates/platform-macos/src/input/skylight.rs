@@ -1745,14 +1745,15 @@ fn focus_failure_hint_from(
 /// AppKit hands pid-routed keys to its key window, so keys meant for
 /// `target_wid` would type into that sibling instead (#3574). An app that
 /// reports no focused window keeps best-effort delivery. A reported window
-/// that is off screen (a hidden tab) is not a holder by itself, but a modal
-/// panel on screen beside it is.
+/// that is off screen (a hidden tab) is not a holder by itself, but it is while
+/// a modal panel is on screen, even when that panel is the target: then nothing
+/// shows that the panel has the focus.
 pub fn sibling_window_focused(pid: libc::pid_t, target_wid: u32) -> bool {
     sibling_holds_focus(
         crate::ax::bindings::focused_window_id_of_pid(pid),
         target_wid,
         |own| crate::windows::describe_window(own).is_some_and(|window| window.is_on_screen),
-        || crate::windows::frontmost_modal_panel(pid).map(|panel| panel.window_id),
+        || crate::windows::frontmost_modal_panel(pid).is_some(),
     )
 }
 
@@ -1787,12 +1788,10 @@ fn sibling_holds_focus(
     focused: Option<crate::ax::exact_target::AxWindowId>,
     target_wid: u32,
     on_screen: impl FnOnce(u32) -> bool,
-    panel: impl FnOnce() -> Option<u32>,
+    panel_visible: impl FnOnce() -> bool,
 ) -> bool {
-    focused.is_some_and(|window| {
-        !window.is(target_wid)
-            && (on_screen(window.own) || panel().is_some_and(|panel| panel != target_wid))
-    })
+    focused
+        .is_some_and(|window| !window.is(target_wid) && (on_screen(window.own) || panel_visible()))
 }
 
 /// What proves that input reaches the target once its app is in front.
@@ -2226,22 +2225,21 @@ mod tests {
 
     #[test]
     fn keys_are_refused_only_while_a_sibling_window_holds_focus() {
-        let visible = |focused| sibling_holds_focus(focused, 235, |_| true, || None);
+        let visible = |focused| sibling_holds_focus(focused, 235, |_| true, || false);
         assert!(visible(Some(AxWindowId::window(237))));
         assert!(!visible(Some(AxWindowId::window(235))));
         // A sheet attached to the target answers to the target's id.
         let sheet = AxWindowId::sheet(240, 235);
         assert!(!visible(Some(sheet)));
         assert!(!visible(None));
-        // A hidden tab holds nothing by itself; an alert beside it does,
-        // unless the alert is the target.
-        let hidden = |panel| {
+        // A hidden tab holds nothing by itself. While an alert is on screen,
+        // the target or not, keys are refused.
+        let hidden = |panel_visible| {
             let tab = Some(AxWindowId::window(237));
-            sibling_holds_focus(tab, 235, |_| false, || panel)
+            sibling_holds_focus(tab, 235, |_| false, || panel_visible)
         };
-        assert!(!hidden(None));
-        assert!(hidden(Some(300)));
-        assert!(!hidden(Some(235)));
+        assert!(!hidden(false));
+        assert!(hidden(true));
     }
 
     #[test]

@@ -659,6 +659,10 @@ impl super::backend::Native {
             };
         }
 
+        // From here on the scroll goes out as keys.
+        if let Some(refusal) = super::refuse_keys_to_ax_less_panel(pid, window_id).await {
+            return refusal;
+        }
         if !delivery_mode.is_foreground() {
             if let Some(wid) = window_id {
                 if let Some(lease) = _mutation_lease.as_ref() {

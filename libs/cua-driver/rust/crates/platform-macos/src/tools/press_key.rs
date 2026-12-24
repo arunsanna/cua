@@ -390,6 +390,9 @@ impl super::backend::Native {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        if let Some(refusal) = super::refuse_keys_to_ax_less_panel(pid, window_id).await {
+            return refusal;
+        }
 
         if let Err(error) = validate_post_target(pid) {
             return delivery_failed(error);
