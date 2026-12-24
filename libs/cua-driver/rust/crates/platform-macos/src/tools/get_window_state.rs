@@ -682,6 +682,12 @@ impl super::backend::Native {
                 // An app's own popup (a menu in its own borderless window) is
                 // held in the tree of the window that opened it (#7672).
                 let host = crate::ax::popup_host::popup_host_window_bounded(pid, window_id).await;
+                // The same test the foreground click makes. An AXWindows read
+                // error leaves the panel unproven there.
+                let modal_panel = ax_windows_error.is_none()
+                    && crate::windows::describe_window(window_id).is_some_and(|window| {
+                        window.pid == pid && window.is_on_screen && window.is_modal_panel()
+                    });
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,
@@ -692,7 +698,7 @@ impl super::backend::Native {
                 ));
                 structured["escalation"] = serde_json::json!({
                     "recommended": "foreground",
-                    "reason": ax_window_unresolved_escalation(host),
+                    "reason": ax_window_unresolved_escalation(host, modal_panel),
                 });
                 if let Some(host) = host {
                     structured["ax_host_window_id"] = serde_json::json!(host);
@@ -1038,8 +1044,9 @@ fn ax_window_unresolved_reason(
 }
 
 /// The `escalation.reason` of an unresolved window, naming the window whose
-/// tree holds it when the window is one of the app's own popups.
-fn ax_window_unresolved_escalation(host_window_id: Option<u32>) -> String {
+/// tree holds it when the window is one of the app's own popups, or the one
+/// route that dismisses it when it is a visible modal panel.
+fn ax_window_unresolved_escalation(host_window_id: Option<u32>, modal_panel: bool) -> String {
     let refused = "observation-only: the screenshot in this response IS the requested \
                    window, but background input (including px) is refused while its AX \
                    surface is unresolved — events could reach a same-process sibling window.";
@@ -1047,6 +1054,12 @@ fn ax_window_unresolved_escalation(host_window_id: Option<u32>) -> String {
         Some(host) => format!(
             "{refused} Its elements are in window_id {host}'s tree: snapshot that window and \
              act by element_token, or act with delivery_mode:\"foreground\"."
+        ),
+        None if modal_panel => format!(
+            "{refused} It is an alert or dialog that accessibility does not list, and it blocks \
+             the app until it is dismissed: call click with this window_id, the x,y of its \
+             button in this screenshot and delivery_mode:\"foreground\". press_key and \
+             type_text to it are refused, because nothing proves the keys would reach it."
         ),
         None => format!(
             "{refused} Re-snapshot after the app settles, or act with \
@@ -1397,10 +1410,28 @@ mod window_scope_contract_tests {
         assert!(reason.starts_with("ax_window_unresolved: window_id 501"));
         assert!(reason.contains("tree of window_id 77 (ax_host_window_id)"));
         assert!(reason.contains("get_window_state with window_id 77"));
-        assert!(ax_window_unresolved_escalation(Some(77)).contains("window_id 77's tree"));
+        assert!(ax_window_unresolved_escalation(Some(77), false).contains("window_id 77's tree"));
         let plain = ax_window_unresolved_reason(501, 11, 1, None, None);
         assert!(!plain.contains("ax_host_window_id"));
-        assert!(ax_window_unresolved_escalation(None).contains("Re-snapshot after the app settles"));
+        assert!(ax_window_unresolved_escalation(None, false)
+            .contains("Re-snapshot after the app settles"));
+    }
+
+    /// arunsanna/cua#32: re-reading never resolves an alert without an
+    /// AXWindow, so the escalation names the click that dismisses it.
+    #[test]
+    fn an_unresolved_modal_panel_names_the_click_that_dismisses_it() {
+        let reason = ax_window_unresolved_escalation(None, true);
+        assert!(reason.contains("alert or dialog"), "{reason}");
+        assert!(
+            reason.contains("call click with this window_id"),
+            "{reason}"
+        );
+        assert!(reason.contains("delivery_mode:\"foreground\""), "{reason}");
+        assert!(reason.contains("press_key and type_text"), "{reason}");
+        assert!(!reason.contains("Re-snapshot"), "{reason}");
+        // A popup whose elements another window holds keeps that route.
+        assert!(ax_window_unresolved_escalation(Some(77), true).contains("window_id 77's tree"));
     }
 
     /// A window that exists before its app answers accessibility is not an

@@ -772,9 +772,8 @@ enum LayerFilter {
     ZeroOnly,
     /// Normal windows and modal panels — what `list_windows` reports without
     /// a pid. A modal panel holds its app's key focus, so a caller that
-    /// cannot see it cannot answer it. A layer-8 window counts only when it
-    /// is visible (alpha above 0) and panel-sized; titles are not required,
-    /// since alerts are often untitled.
+    /// cannot see it cannot answer it (see
+    /// [`WindowDescription::is_modal_panel`]).
     ZeroAndModalPanels,
     /// Every layer, accessory windows included.
     AnyLayer,
@@ -784,13 +783,7 @@ impl LayerFilter {
     fn admits(self, window: &WindowDescription) -> bool {
         match self {
             LayerFilter::ZeroOnly => window.layer == 0,
-            LayerFilter::ZeroAndModalPanels => {
-                window.layer == 0
-                    || (window.layer == MODAL_PANEL_LAYER
-                        && window.alpha > 0.0
-                        && window.bounds.width >= MIN_MODAL_PANEL_EDGE_PT
-                        && window.bounds.height >= MIN_MODAL_PANEL_EDGE_PT)
-            }
+            LayerFilter::ZeroAndModalPanels => window.layer == 0 || window.is_modal_panel(),
             LayerFilter::AnyLayer => true,
         }
     }
@@ -825,6 +818,53 @@ pub(crate) struct WindowDescription {
     pub(crate) is_on_screen: bool,
     /// `kCGWindowAlpha`: 0 is fully transparent.
     pub(crate) alpha: f64,
+}
+
+impl WindowDescription {
+    /// Whether this is an alert, open/save panel or other app-modal dialog: a
+    /// layer-8 window that is visible (alpha above 0) and panel-sized. Titles
+    /// are not required, since alerts are often untitled.
+    pub(crate) fn is_modal_panel(&self) -> bool {
+        self.layer == MODAL_PANEL_LAYER
+            && self.alpha > 0.0
+            && self.bounds.width >= MIN_MODAL_PANEL_EDGE_PT
+            && self.bounds.height >= MIN_MODAL_PANEL_EDGE_PT
+    }
+}
+
+/// The frontmost modal panel `pid` has on screen. It blocks the app's other
+/// windows until it is dismissed.
+pub(crate) fn frontmost_modal_panel(pid: i32) -> Option<WindowDescription> {
+    modal_panel_in(on_screen_descriptions(), pid)
+}
+
+/// [`frontmost_modal_panel`] over a front-to-back window list.
+fn modal_panel_in(windows: Vec<WindowDescription>, pid: i32) -> Option<WindowDescription> {
+    windows
+        .into_iter()
+        .find(|window| window.pid == pid && window.is_on_screen && window.is_modal_panel())
+}
+
+/// Whether `window_id` is an on-screen modal panel of `pid` that the app's
+/// `AXWindows` leaves out (Terminal's alerts, arunsanna/cua#32). Accessibility
+/// can then never report it focused. False when `AXWindows` cannot be read.
+pub(crate) fn is_ax_less_modal_panel(pid: i32, window_id: u32) -> bool {
+    describe_window(window_id).is_some_and(|window| {
+        ax_less_modal_panel_in(&window, pid, || {
+            crate::ax::bindings::ax_window_ids_of_pid(pid)
+        })
+    })
+}
+
+fn ax_less_modal_panel_in(
+    window: &WindowDescription,
+    pid: i32,
+    ax_window_ids: impl FnOnce() -> Option<std::collections::HashSet<u32>>,
+) -> bool {
+    window.pid == pid
+        && window.is_on_screen
+        && window.is_modal_panel()
+        && ax_window_ids().is_some_and(|ids| !ids.contains(&window.window_id))
 }
 
 /// Parse one CGWindowList description dictionary.
@@ -1667,6 +1707,49 @@ mod tests {
             ),
             WindowCover::Covered(front_popup)
         );
+    }
+
+    /// arunsanna/cua#32: Terminal's stacked, untitled alerts beside a live
+    /// window, a retained off-screen alert and another app's alert.
+    #[test]
+    fn the_frontmost_visible_modal_panel_of_the_app_is_found() {
+        let window = |window_id: u32, pid: i32, layer: i32, is_on_screen: bool| WindowDescription {
+            window_id,
+            pid,
+            app_name: "Terminal".into(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x: 591.0,
+                y: 155.0,
+                width: 410.0,
+                height: 432.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+        let windows = vec![
+            window(900, 11, MODAL_PANEL_LAYER, true),
+            window(13968, 76619, MODAL_PANEL_LAYER, false),
+            window(14008, 76619, MODAL_PANEL_LAYER, true),
+            window(13978, 76619, MODAL_PANEL_LAYER, true),
+            window(13959, 76619, 0, true),
+        ];
+        let found = |pid| modal_panel_in(windows.clone(), pid).map(|panel| panel.window_id);
+        assert_eq!(found(76619), Some(14008));
+        assert_eq!(found(11), Some(900));
+        assert_eq!(found(12), None);
+
+        let ids = |ids: &[u32]| Some(ids.iter().copied().collect());
+        let panel = &windows[3];
+        assert!(ax_less_modal_panel_in(panel, 76619, || ids(&[13959])));
+        // Listed by accessibility, unreadable, another app's, off screen, or
+        // an ordinary window: none is an AX-less panel.
+        assert!(!ax_less_modal_panel_in(panel, 76619, || ids(&[13978])));
+        assert!(!ax_less_modal_panel_in(panel, 76619, || None));
+        assert!(!ax_less_modal_panel_in(panel, 11, || ids(&[])));
+        assert!(!ax_less_modal_panel_in(&windows[1], 76619, || ids(&[])));
+        assert!(!ax_less_modal_panel_in(&windows[4], 76619, || ids(&[])));
     }
 
     #[test]

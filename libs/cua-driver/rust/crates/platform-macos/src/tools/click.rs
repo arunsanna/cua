@@ -1919,9 +1919,10 @@ impl super::backend::Native {
                                 Ok(prepared_point.get())
                             }
                             (PixelClickRoute::ForegroundHid, Some(wid)) => {
-                                crate::input::skylight::with_foreground_hid_activation(
+                                crate::input::skylight::with_foreground_hid_click(
                                     pid as libc::pid_t,
                                     wid,
+                                    (initial_point.screen_x, initial_point.screen_y),
                                     || do_click(initial_point),
                                 )?;
                                 Ok(initial_point)

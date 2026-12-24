@@ -990,6 +990,18 @@ fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollow
     }
 }
 
+/// The refusal of keys (with their focus click) for a modal panel that
+/// accessibility does not list.
+fn ax_less_panel_keys_refusal(window_id: u32) -> cua_driver_core::protocol::ToolResult {
+    pixel_route::foreground_unavailable(
+        "focus click",
+        window_id,
+        "it is an alert or dialog that accessibility does not list, so nothing proves that keys \
+         would reach it; dismiss it with click on its button instead (same window_id and x,y, \
+         delivery_mode:\"foreground\")",
+    )
+}
+
 /// Keep an existing selection when the exact target already has focus.
 /// A retained web element avoids Chromium's cached hit-test of an enclosing
 /// web area. Only foreground delivery may fall back to a real click.
@@ -1006,6 +1018,18 @@ pub(crate) async fn focus_by_pixel(
     let os = backend::Native {
         state: state.clone(),
     };
+    // The click would press the panel's button, and the keys after it would go
+    // to whatever window is key next.
+    if let Some(wid) = window_id.filter(|_| foreground) {
+        let ax_less = cua_driver_core::desktop_state::spawn_blocking(move || {
+            crate::windows::is_ax_less_modal_panel(pid, wid)
+        })
+        .await
+        .unwrap_or(false);
+        if ax_less {
+            return Err(ax_less_panel_keys_refusal(wid));
+        }
+    }
     if let Some(wid) = window_id {
         if let Some(lease) = mutation_lease {
             let (gate_element, gate_action) = match target {
@@ -1199,6 +1223,20 @@ mod pixel_focus_refusal_tests {
             state.tool(cua_driver_core::os_backend::Operation::TypeText),
         ));
         registry
+    }
+
+    #[test]
+    fn keys_for_an_ax_less_panel_point_at_the_click_that_dismisses_it() {
+        let refusal = ax_less_panel_keys_refusal(13978);
+        assert_eq!(refusal.is_error, Some(true));
+        assert_eq!(
+            refusal.structured_content.as_ref().expect("structured")["code"],
+            "foreground_unavailable"
+        );
+        let text = first_text(&refusal);
+        assert!(text.contains("window 13978"), "{text}");
+        assert!(text.contains("dismiss it with click"), "{text}");
+        assert!(text.contains("delivery_mode:\"foreground\""), "{text}");
     }
 
     #[tokio::test]
