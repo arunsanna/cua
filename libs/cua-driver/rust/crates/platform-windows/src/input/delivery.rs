@@ -33,56 +33,10 @@
 //! not have the same per-framework silent-drop problem). Tools call into
 //! this helper instead of inlining the class checks.
 
-use serde_json::Value;
-
-/// Family of synthetic input events. Used together with the target HWND
-/// to decide whether PostMessage will be silently dropped.
-#[derive(Copy, Clone, Debug)]
-pub enum EventKind {
-    /// `WM_LBUTTONDOWN/UP`, `WM_RBUTTONDOWN/UP`, `WM_MBUTTONDOWN/UP`.
-    MouseClick,
-    /// `WM_MOUSEMOVE` (also covers drag intermediate steps).
-    MouseMove,
-    /// `WM_VSCROLL` / `WM_HSCROLL`.
-    MouseScroll,
-    /// `WM_KEYDOWN/UP` with no modifiers — plain key tap.
-    Keystroke,
-    /// `WM_KEYDOWN/UP` with modifiers — accelerator candidate (Ctrl+S etc).
-    KeyCombo,
-    /// `WM_CHAR` text input.
-    TextInput,
-}
-
-impl EventKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::MouseClick => "mouse_click",
-            Self::MouseMove => "mouse_move",
-            Self::MouseScroll => "mouse_scroll",
-            Self::Keystroke => "keystroke",
-            Self::KeyCombo => "key_combo",
-            Self::TextInput => "text_input",
-        }
-    }
-}
+pub use crate::hybrid_chromium::EventKind;
 
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
-
-/// JSON-schema fragment for the `delivery_mode` field. Include this in every
-/// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
-/// the macOS surface.
-pub fn delivery_mode_schema() -> Value {
-    // Borrow the canonical SHAPE (type/enum) from the shared cross-platform
-    // builder so it can never drift from the consistency gate, while keeping the
-    // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
-    cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Always try background first (default). UIA Invoke or PostMessage keeps the user's \
-         window in front. Only retry with foreground after background_unavailable or a \
-         verified no-op. Never infer this from the app type. Foreground activates the target \
-         for SendInput, then attempts to restore prior focus.",
-    )
-}
 
 /// Returns true if PostMessage on `hwnd` for this `event_kind` is empirically
 /// known to be silently dropped by the target's input stack.
@@ -91,27 +45,30 @@ pub fn delivery_mode_schema() -> Value {
 /// (`gdkWindowToplevel` / `gdkSurfaceToplevel`) detection.
 pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
     use EventKind::*;
-    if crate::input::is_chromium_target_window(hwnd) {
-        // Chromium's input thread architecture requires SendInput-queue
-        // origin for pointer and keyboard events (#1623). Posted WM_CHAR and
-        // plain key messages can return success while a background renderer
-        // receives nothing, so they must be refused as honestly as chords.
-        return matches!(
-            kind,
-            MouseClick | MouseMove | MouseScroll | Keystroke | KeyCombo | TextInput
-        );
-    }
-    if crate::input::has_chromium_descendant(hwnd) {
-        // Embedded WebView2 hosts retain useful UIA/top-level routes for
-        // clicks and ValuePattern text. Their drag, wheel and modifier-chord
-        // paths still depend on the renderer's system input queue.
-        return matches!(kind, MouseMove | MouseScroll | KeyCombo);
+    // Chromium top-level frames require SendInput-queue origin for all pointer
+    // and keyboard events (#1623). Hybrid native windows (such as Office/Win32/
+    // WPF frames embedding CEF or WebView2 children) retain the existing drag/
+    // wheel drop and click/keystroke/text allow rules; for KeyCombo they defer
+    // to the host window's own toolkit policy (including
+    // `posted_modifiers_are_ignored` below) when focus is confirmed native, and
+    // fail closed otherwise (#9183).
+    match crate::hybrid_chromium::chromium_delivery_decision(
+        kind,
+        crate::input::is_chromium_target_window(hwnd),
+        || crate::input::has_chromium_descendant(hwnd),
+        || crate::input::keyboard::probe_hybrid_focus(hwnd),
+    ) {
+        crate::hybrid_chromium::HybridEventDecision::Drop => return true,
+        crate::hybrid_chromium::HybridEventDecision::Allow => return false,
+        crate::hybrid_chromium::HybridEventDecision::DeferToHost => {}
     }
     if is_wpf_target_window(hwnd) {
         // WPF ignores posted pointer messages unless the live system cursor is
         // over the window. Its InputManager also ignores posted key messages
-        // while another native window owns foreground; PostMessage still
-        // returns success, so both routes need an honest refusal.
+        // while another native window owns foreground, and even when WPF is
+        // foreground, posted modifier keys never update GetKeyState (#7711), so
+        // a posted KeyCombo would land as a bare character. PostMessage still
+        // returns success, so these routes need an honest refusal.
         //
         // Do not classify WM_VSCROLL/WM_HSCROLL here: the scroll tool posts the
         // scrollbar messages directly to the top-level HWND, and WPF hosts that
@@ -167,6 +124,43 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
     posted_modifiers_are_ignored(kind)
 }
 
+/// Run the synchronous Win32 delivery-drop check and (when
+/// `check_element_target` is true) hybrid-Chromium element-ancestry probe off
+/// the async executor. Fails closed (`true`) if the blocking task does not
+/// finish.
+pub(crate) async fn background_key_would_be_dropped(
+    hwnd: u64,
+    kind: EventKind,
+    check_element_target: bool,
+    admitted: &Option<crate::uia::snapshot::RetainedElement>,
+) -> bool {
+    let admitted = check_element_target.then(|| admitted.clone()).flatten();
+    cua_driver_core::desktop_state::spawn_blocking(move || {
+        would_be_silently_dropped(hwnd, kind)
+            || (check_element_target
+                && hybrid_element_targets_chromium_sync(hwnd, admitted.as_ref()))
+    })
+    .await
+    .unwrap_or(true)
+}
+
+/// Return true when a background `KeyCombo` addressed via `element_token`
+/// inside a hybrid native/Chromium window targets Chromium/web content (or
+/// when its HWND ancestry cannot be verified, fail-closed).
+fn hybrid_element_targets_chromium_sync(
+    hwnd: u64,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
+) -> bool {
+    crate::input::has_chromium_descendant(hwnd)
+        && admitted.is_none_or(|element| {
+            let in_chromium = (!element.in_web_content)
+                .then(|| element.nearest_native_window_handle())
+                .flatten()
+                .and_then(|target| crate::input::keyboard::hwnd_in_chromium_ancestry(target, hwnd));
+            crate::hybrid_chromium::element_targets_chromium(element.in_web_content, in_chromium)
+        })
+}
+
 /// A posted modifier key never reaches `GetKeyState`, so a background chord
 /// lands as its bare key on any target not proven to read modifiers from the
 /// message itself. Refuse it rather than type the wrong key.
@@ -176,7 +170,8 @@ fn posted_modifiers_are_ignored(kind: EventKind) -> bool {
 
 fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {
     matches!(kind, EventKind::MouseClick | EventKind::MouseMove)
-        || (!target_is_foreground && matches!(kind, EventKind::Keystroke | EventKind::KeyCombo))
+        || posted_modifiers_are_ignored(kind)
+        || (!target_is_foreground && matches!(kind, EventKind::Keystroke))
 }
 
 fn tk_drops_event(kind: EventKind) -> bool {
@@ -562,9 +557,34 @@ mod tests {
         assert!(wpf_drops_event(EventKind::Keystroke, false));
         assert!(wpf_drops_event(EventKind::KeyCombo, false));
         assert!(!wpf_drops_event(EventKind::Keystroke, true));
-        assert!(!wpf_drops_event(EventKind::KeyCombo, true));
+        assert!(wpf_drops_event(EventKind::KeyCombo, true));
         assert!(!wpf_drops_event(EventKind::TextInput, false));
         assert!(!wpf_drops_event(EventKind::MouseScroll, false));
+    }
+
+    #[test]
+    fn foreground_hybrid_wpf_with_native_focus_drops_key_combo() {
+        // Hybrid WPF + WebView2/CEF defers to the WPF host policy when focus is
+        // confirmed native; even while foreground, raw posted KeyCombo must be
+        // refused so modifiers never drop and type a bare character (#7711).
+        let decision = crate::hybrid_chromium::chromium_delivery_decision(
+            EventKind::KeyCombo,
+            false,
+            || true,
+            || crate::hybrid_chromium::HybridFocus::Native,
+        );
+        assert_eq!(
+            decision,
+            crate::hybrid_chromium::HybridEventDecision::DeferToHost
+        );
+        let dropped = match decision {
+            crate::hybrid_chromium::HybridEventDecision::Drop => true,
+            crate::hybrid_chromium::HybridEventDecision::Allow => false,
+            crate::hybrid_chromium::HybridEventDecision::DeferToHost => {
+                wpf_drops_event(EventKind::KeyCombo, true)
+            }
+        };
+        assert!(dropped);
     }
 
     #[test]
@@ -579,7 +599,10 @@ mod tests {
 
     #[test]
     fn delivery_mode_schema_keeps_persistent_activation_out_of_the_input_ladder() {
-        let schema = delivery_mode_schema();
+        let schema = cua_driver_core::os_backend::Operation::Click
+            .definition(cua_driver_contract::Platform::Windows)
+            .input_schema["properties"]["delivery_mode"]
+            .clone();
         let description = schema["description"]
             .as_str()
             .expect("delivery_mode description");

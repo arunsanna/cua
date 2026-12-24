@@ -408,7 +408,6 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
             ("browser_refusal_count_bucket", Value::String("0".into())),
             ("had_successful_tool", Value::Bool(true)),
             ("had_successful_computer_action", Value::Bool(true)),
-            ("used_page", Value::Bool(false)),
             ("used_browser", Value::Bool(true)),
             ("used_cursor_tools", Value::Bool(false)),
             ("used_recording", Value::Bool(false)),
@@ -522,7 +521,6 @@ struct AgentSessionState {
     browser_refusal_count: u64,
     had_successful_tool: bool,
     had_successful_computer_action: bool,
-    used_page: bool,
     used_browser: bool,
     used_cursor_tools: bool,
     used_recording: bool,
@@ -547,7 +545,6 @@ impl AgentSessionState {
             browser_refusal_count: 0,
             had_successful_tool: false,
             had_successful_computer_action: false,
-            used_page: false,
             used_browser: false,
             used_cursor_tools: false,
             used_recording: false,
@@ -579,16 +576,7 @@ impl AgentSessionState {
         }
         let used_browser = matches!(
             tool_name,
-            "get_browser_state"
-                | "browser_prepare"
-                | "browser_navigate"
-                | "browser_motion_policy"
-                | "browser_click"
-                | "browser_type"
-                | "browser_dialog"
-                | "browser_set_input_files"
-                | "browser_download"
-                | "browser_pointer"
+            "get_browser_state" | "browser_prepare" | "browser_cdp"
         );
         let refused = outcome.refusal_code.is_refusal();
         let completed_computer_action = computer_action && !refused;
@@ -602,16 +590,9 @@ impl AgentSessionState {
             .saturating_add(u64::from(used_browser && refused));
         self.had_successful_tool |= outcome.success;
         self.had_successful_computer_action |= outcome.success && completed_computer_action;
-        self.used_page |= tool_name == "page";
         self.used_browser |= used_browser;
-        self.used_cursor_tools |= matches!(
-            tool_name,
-            "set_agent_cursor_enabled"
-                | "set_agent_cursor_motion"
-                | "set_agent_cursor_theme"
-                | "set_agent_cursor_badge"
-                | "get_agent_cursor_state"
-        );
+        self.used_cursor_tools |=
+            matches!(tool_name, "set_agent_cursor" | "get_agent_cursor_state");
         self.used_recording |= matches!(tool_name, "start_recording" | "stop_recording");
         self.used_config_write |= tool_name == "set_config";
     }
@@ -668,7 +649,6 @@ impl AgentSessionState {
                 "had_successful_computer_action",
                 Value::Bool(self.had_successful_computer_action),
             ),
-            ("used_page", Value::Bool(self.used_page)),
             ("used_browser", Value::Bool(self.used_browser)),
             ("used_cursor_tools", Value::Bool(self.used_cursor_tools)),
             ("used_recording", Value::Bool(self.used_recording)),
@@ -1830,12 +1810,9 @@ pub(crate) fn capture_cli_completed(
     }
 }
 
+// An older launcher can still own this invocation's completion.
 pub(crate) fn is_wrapped_cli_child() -> bool {
     parse_env_bool(ENV_CLI_WRAPPED_CHILD).unwrap_or(false)
-}
-
-pub(crate) fn cli_wrapped_child_env() -> &'static str {
-    ENV_CLI_WRAPPED_CHILD
 }
 
 /// Run the hidden delivery worker before CLI parsing. The foreground parent
@@ -1970,7 +1947,7 @@ fn fixed_cli_command(command: &str) -> &'static str {
     }
 }
 
-fn fixed_tool_name(tool_name: &str) -> String {
+pub(crate) fn fixed_tool_name(tool_name: &str) -> String {
     if cua_driver_core::tool::default_capabilities_for(tool_name).is_empty() {
         "other".into()
     } else {
@@ -1982,7 +1959,7 @@ fn fixed_tool_name(tool_name: &str) -> String {
     }
 }
 
-fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
+pub(crate) fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
     match command {
         "recording" => match operation {
             "start" => "start",
@@ -3257,8 +3234,8 @@ mod tests {
             false,
             Some(cua_driver_core::session::CaptureModality::Desktop),
             &ToolCompletionObservation {
-                tool_name: "page".into(),
-                operation: cua_driver_core::server::ToolOperation::QueryDom,
+                tool_name: "get_window_state".into(),
+                operation: cua_driver_core::server::ToolOperation::NotApplicable,
                 computer_action: false,
                 success: false,
                 error_class: ToolErrorClass::InternalError,
@@ -3285,7 +3262,6 @@ mod tests {
         assert_eq!(properties["error_count_bucket"], "1");
         assert_eq!(properties["had_successful_tool"], true);
         assert_eq!(properties["had_successful_computer_action"], true);
-        assert_eq!(properties["used_page"], true);
         assert_eq!(properties["used_browser"], false);
         assert_eq!(properties["browser_refusal_count_bucket"], "0");
         assert_eq!(properties["cursor_theme"], "custom");
@@ -3324,12 +3300,12 @@ mod tests {
         };
 
         let outcome = ToolCompletionObservation {
-            tool_name: "browser_click".into(),
-            operation: ToolOperation::BrowserClickTrusted,
+            tool_name: "browser_cdp".into(),
+            operation: ToolOperation::BrowserCdp,
             computer_action: true,
             success: true,
             error_class: ToolErrorClass::None,
-            refusal_code: ToolRefusalCode::BrowserInputTrustUnavailable,
+            refusal_code: ToolRefusalCode::BrowserActionUnavailable,
             duration_bucket: DurationBucket::Ms50To249,
             output_type: OutputType::Text,
             output_size_bucket: OutputSizeBucket::Under1KiB,
@@ -3339,9 +3315,9 @@ mod tests {
         assert_eq!(event_properties["error_class"], "none");
         assert_eq!(
             event_properties["refusal_code"],
-            "browser_input_trust_unavailable"
+            "browser_action_unavailable"
         );
-        assert_eq!(event_properties["operation"], "browser_click_trusted");
+        assert_eq!(event_properties["operation"], "browser_cdp");
 
         let mut state = AgentSessionState::new(
             Transport::McpStdio,
@@ -3366,17 +3342,9 @@ mod tests {
         };
 
         for (tool_name, operation) in [
-            ("browser_motion_policy", ToolOperation::NotApplicable),
-            ("browser_dialog", ToolOperation::BrowserDialogAccept),
-            (
-                "browser_set_input_files",
-                ToolOperation::BrowserSetInputFiles,
-            ),
-            ("browser_download", ToolOperation::BrowserDownload),
-            (
-                "browser_pointer",
-                ToolOperation::BrowserPointerDoubleClickDomEvent,
-            ),
+            ("get_browser_state", ToolOperation::BrowserBind),
+            ("browser_prepare", ToolOperation::BrowserPrepareIsolated),
+            ("browser_cdp", ToolOperation::BrowserCdp),
         ] {
             let mut state = AgentSessionState::new(
                 Transport::McpStdio,
@@ -3532,8 +3500,8 @@ mod tests {
             ToolErrorClass, ToolOperation,
         };
         let properties = tool_completion_properties(ToolCompletionObservation {
-            tool_name: "browser_type".into(),
-            operation: ToolOperation::BrowserTypeInsertText,
+            tool_name: "browser_cdp".into(),
+            operation: ToolOperation::BrowserCdp,
             computer_action: true,
             success: true,
             error_class: ToolErrorClass::None,
@@ -3542,7 +3510,7 @@ mod tests {
             output_type: OutputType::Text,
             output_size_bucket: OutputSizeBucket::Under1KiB,
         });
-        assert_eq!(properties["operation"], "browser_type_insert_text");
+        assert_eq!(properties["operation"], "browser_cdp");
         assert_eq!(properties["computer_action"], true);
         let serialized = serde_json::to_string(&properties).unwrap();
         for forbidden in ["selector", "private typed text", "script"] {
