@@ -3609,7 +3609,15 @@ export type WindowInfo = {
      * autocomplete while another window keeps keyboard focus. Skip both
      * when choosing an input window. Omitted for ordinary windows.
      */
-    kind?: string
+    kind?: string,
+    /**
+     * macOS only: whether `get_window_state` can resolve this window's
+     * accessibility tree. When `false` that call returns an empty tree with
+     * `ax_window_unresolved`. Omitted when it is not known without trying
+     * (the app did not answer, or the window is on another Space), and on
+     * Windows and Linux.
+     */
+    axResolvable?: boolean
 }
 
 /**
@@ -3617,7 +3625,8 @@ export type WindowInfo = {
  */
 export const WindowInfo = (() => {
     const defaults = () => ({
-        kind: undefined
+        kind: undefined,
+        axResolvable: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<WindowInfo, ReturnType<typeof defaults>>(defaults);
@@ -3646,7 +3655,8 @@ const FfiConverterTypeWindowInfo = (() => {
                 currentSpaceId: FfiConverterOptionalUInt64.read(from),
                 onCurrentSpace: FfiConverterOptionalBoolean.read(from),
                 spaceIds: FfiConverterOptionalSequenceUInt64.read(from),
-                kind: FfiConverterOptionalString.read(from)
+                kind: FfiConverterOptionalString.read(from),
+                axResolvable: FfiConverterOptionalBoolean.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -3663,6 +3673,7 @@ const FfiConverterTypeWindowInfo = (() => {
             FfiConverterOptionalBoolean.write(value.onCurrentSpace, into);
             FfiConverterOptionalSequenceUInt64.write(value.spaceIds, into);
             FfiConverterOptionalString.write(value.kind, into);
+            FfiConverterOptionalBoolean.write(value.axResolvable, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterUInt64.allocationSize(value.windowId) +
@@ -3677,7 +3688,8 @@ const FfiConverterTypeWindowInfo = (() => {
              FfiConverterOptionalUInt64.allocationSize(value.currentSpaceId) +
              FfiConverterOptionalBoolean.allocationSize(value.onCurrentSpace) +
              FfiConverterOptionalSequenceUInt64.allocationSize(value.spaceIds) +
-             FfiConverterOptionalString.allocationSize(value.kind);
+             FfiConverterOptionalString.allocationSize(value.kind) +
+             FfiConverterOptionalBoolean.allocationSize(value.axResolvable);
 
         }
     };

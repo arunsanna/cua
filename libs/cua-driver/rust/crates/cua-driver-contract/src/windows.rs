@@ -312,6 +312,14 @@ pub struct WindowInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub kind: Option<String>,
+    /// macOS only: whether `get_window_state` can resolve this window's
+    /// accessibility tree. When `false` that call returns an empty tree with
+    /// `ax_window_unresolved`. Omitted when it is not known without trying
+    /// (the app did not answer, or the window is on another Space), and on
+    /// Windows and Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub ax_resolvable: Option<bool>,
 }
 
 /// [`WindowInfo::kind`] of the window-sharing indicator macOS attaches to a
@@ -577,6 +585,7 @@ mod tests {
             json!({"pid":null,"z_index":null,"x":-10,"y":0,"width":100,"height":80}),
             json!({"pid":7,"z_index":5,"layer":0,"kind":"window_sharing_indicator"}),
             json!({"pid":7,"z_index":6,"layer":0,"kind":"passive_popup"}),
+            json!({"pid":7,"z_index":7,"layer":0,"ax_resolvable":false}),
         ] {
             let mut window = json!({"window_id":9007199254740993_u64,"app_name":"Example","title":"Document","bounds":{"x":-10,"y":0,"width":100,"height":80},"is_on_screen":true});
             window

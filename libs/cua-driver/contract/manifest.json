@@ -2507,6 +2507,12 @@
                 "app_name": {
                   "type": "string"
                 },
+                "ax_resolvable": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "bounds": {
                   "properties": {
                     "height": {

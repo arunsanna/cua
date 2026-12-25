@@ -33,6 +33,8 @@ These objects are argument fragments for tools advertising `target`, not standal
 
 `list_windows.z_index` uses larger integers for windows nearer the front. A null value is unknown, not zero; array order is not stacking evidence. Titles, bounds, and application identity help select among returned candidates but never replace an exact identifier.
 
+On macOS, `ax_resolvable:false` marks a window `get_window_state` returns no tree for; choose one marked `true`. An absent value is unknown. When a read still comes back `ax_window_unresolved`, read `ax_sibling_window_id` if the response names one instead of repeating the call.
+
 ## Observe
 
 `get_window_state({pid, window_id})` requests the accessibility tree and a grounding screenshot by default. Start with `query` (or `max_elements`) instead of a full read, and verify at checkpoints rather than after every action. Check what actually came back: permission, backing-store, or surface-identity failures can leave usable tree data without an image. `screenshot_error` and `screenshot_frame_valid:false` are not empty-tree signals.

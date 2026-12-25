@@ -35,6 +35,7 @@ pub mod tree;
 pub(crate) mod web_area;
 pub(crate) mod web_effect;
 pub(crate) mod web_popup;
+pub(crate) mod window_listing;
 pub mod window_scope;
 
 pub use snapshot::Snapshots;

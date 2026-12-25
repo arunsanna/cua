@@ -243,8 +243,13 @@ impl WindowList {
                 Some(WINDOW_KIND_PASSIVE_POPUP) => " [passive popup]",
                 _ => "",
             };
+            let unreadable = if row["ax_resolvable"] == false {
+                " [no readable tree]"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "- {app} (pid {pid}) {title} [window_id: {id}]{tag}{kind}"
+                "- {app} (pid {pid}) {title} [window_id: {id}]{tag}{kind}{unreadable}"
             ));
         }
         if platform != Platform::Windows {

@@ -302,7 +302,7 @@ pub(crate) unsafe fn attached_sheets(window: AXUIElementRef) -> Vec<AXUIElementR
 /// # Safety
 ///
 /// `window` must be a valid `AXUIElementRef` for the duration of the call.
-unsafe fn attached_sheet_ids(window: AXUIElementRef) -> Vec<u32> {
+pub(crate) unsafe fn attached_sheet_ids(window: AXUIElementRef) -> Vec<u32> {
     attached_sheets(window)
         .into_iter()
         .filter_map(|sheet| {

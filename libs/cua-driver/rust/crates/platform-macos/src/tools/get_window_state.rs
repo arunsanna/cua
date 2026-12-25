@@ -688,6 +688,12 @@ impl super::backend::Native {
                     && crate::windows::describe_window(window_id).is_some_and(|window| {
                         window.pid == pid && window.is_on_screen && window.is_modal_panel()
                     });
+                let sibling = match host {
+                    Some(_) => None,
+                    None => {
+                        crate::ax::window_listing::readable_sibling_bounded(pid, window_id).await
+                    }
+                };
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,
@@ -695,13 +701,17 @@ impl super::backend::Native {
                     ax_window_count,
                     ax_windows_error,
                     host,
+                    sibling,
                 ));
                 structured["escalation"] = serde_json::json!({
                     "recommended": "foreground",
-                    "reason": ax_window_unresolved_escalation(host, modal_panel),
+                    "reason": ax_window_unresolved_escalation(host, modal_panel, sibling),
                 });
                 if let Some(host) = host {
                     structured["ax_host_window_id"] = serde_json::json!(host);
+                }
+                if let Some(sibling) = sibling {
+                    structured["ax_sibling_window_id"] = serde_json::json!(sibling);
                 }
             }
         }
@@ -1016,6 +1026,7 @@ fn ax_window_unresolved_reason(
     ax_window_count: usize,
     ax_windows_error: Option<crate::ax::bindings::AXError>,
     host_window_id: Option<u32>,
+    sibling_window_id: Option<u32>,
 ) -> String {
     let evidence = match ax_windows_error {
         Some(error) => format!(
@@ -1033,36 +1044,50 @@ fn ax_window_unresolved_reason(
          reachable under this pid belong to other surfaces (the menu bar, other windows), \
          not to the requested window, so presenting them would misground the next action."
     );
-    match host_window_id {
-        Some(host) => format!(
+    match (host_window_id, sibling_window_id) {
+        (Some(host), _) => format!(
             "{unresolved} This window is a popup of the app whose elements are in the tree \
              of window_id {host} (ax_host_window_id): call get_window_state with window_id \
              {host} and act on the popup's items by element_token."
         ),
-        None => unresolved,
+        (None, Some(sibling)) => format!(
+            "{unresolved} Reading this window again returns the same answer while the app keeps \
+             it out of its accessibility tree. The same app has a readable window: call \
+             get_window_state with pid {pid} and window_id {sibling} (ax_sibling_window_id)."
+        ),
+        (None, None) => unresolved,
     }
 }
 
 /// The `escalation.reason` of an unresolved window, naming the window whose
-/// tree holds it when the window is one of the app's own popups, or the one
-/// route that dismisses it when it is a visible modal panel.
-fn ax_window_unresolved_escalation(host_window_id: Option<u32>, modal_panel: bool) -> String {
+/// tree holds it when the window is one of the app's own popups, the one route
+/// that dismisses it when it is a visible modal panel, or else a readable
+/// window of the same app.
+fn ax_window_unresolved_escalation(
+    host_window_id: Option<u32>,
+    modal_panel: bool,
+    sibling_window_id: Option<u32>,
+) -> String {
     let refused = "observation-only: the screenshot in this response IS the requested \
                    window, but background input (including px) is refused while its AX \
                    surface is unresolved — events could reach a same-process sibling window.";
-    match host_window_id {
-        Some(host) => format!(
+    match (host_window_id, sibling_window_id) {
+        (Some(host), _) => format!(
             "{refused} Its elements are in window_id {host}'s tree: snapshot that window and \
              act by element_token, or act with delivery_mode:\"foreground\"."
         ),
-        None if modal_panel => format!(
+        (None, _) if modal_panel => format!(
             "{refused} It is an alert or dialog that accessibility does not list, and it blocks \
              the app until it is dismissed: call click with this window_id, the x,y of its \
              button in this screenshot and delivery_mode:\"foreground\". Only a click by x,y \
              reaches it: drag, press_key and type_text to it are refused, with or without x,y, \
              because nothing proves they would reach it."
         ),
-        None => format!(
+        (None, Some(sibling)) => format!(
+            "{refused} Call get_window_state with window_id {sibling} to work in this app's \
+             readable window, or act on this one with delivery_mode:\"foreground\"."
+        ),
+        (None, None) => format!(
             "{refused} Re-snapshot after the app settles, or act with \
              delivery_mode:\"foreground\"."
         ),
@@ -1394,12 +1419,11 @@ mod window_scope_contract_tests {
                 ax_windows_error: error
             }
         );
-        let reason = ax_window_unresolved_reason(800, 11, 0, error, None);
+        let reason = ax_window_unresolved_reason(800, 11, 0, error, None, None);
         assert!(reason.contains("AXError -25204 (kAXErrorCannotComplete)"));
         assert!(!reason.contains("none of the 0 AXWindow"));
-        assert!(
-            ax_window_unresolved_reason(800, 11, 2, None, None).contains("none of the 2 AXWindow")
-        );
+        assert!(ax_window_unresolved_reason(800, 11, 2, None, None, None)
+            .contains("none of the 2 AXWindow"));
     }
 
     /// #7672: an app's own popup window resolves to no AXWindow, but its
@@ -1407,14 +1431,16 @@ mod window_scope_contract_tests {
     /// name that window so the agent snapshots it instead of the empty popup.
     #[test]
     fn an_unresolved_popup_names_the_window_whose_tree_holds_it() {
-        let reason = ax_window_unresolved_reason(501, 11, 1, None, Some(77));
+        let reason = ax_window_unresolved_reason(501, 11, 1, None, Some(77), None);
         assert!(reason.starts_with("ax_window_unresolved: window_id 501"));
         assert!(reason.contains("tree of window_id 77 (ax_host_window_id)"));
         assert!(reason.contains("get_window_state with window_id 77"));
-        assert!(ax_window_unresolved_escalation(Some(77), false).contains("window_id 77's tree"));
-        let plain = ax_window_unresolved_reason(501, 11, 1, None, None);
+        assert!(
+            ax_window_unresolved_escalation(Some(77), false, None).contains("window_id 77's tree")
+        );
+        let plain = ax_window_unresolved_reason(501, 11, 1, None, None, None);
         assert!(!plain.contains("ax_host_window_id"));
-        assert!(ax_window_unresolved_escalation(None, false)
+        assert!(ax_window_unresolved_escalation(None, false, None)
             .contains("Re-snapshot after the app settles"));
     }
 
@@ -1422,7 +1448,7 @@ mod window_scope_contract_tests {
     /// AXWindow, so the escalation names the click that dismisses it.
     #[test]
     fn an_unresolved_modal_panel_names_the_click_that_dismisses_it() {
-        let reason = ax_window_unresolved_escalation(None, true);
+        let reason = ax_window_unresolved_escalation(None, true, None);
         assert!(reason.contains("alert or dialog"), "{reason}");
         assert!(
             reason.contains("call click with this window_id"),
@@ -1433,7 +1459,34 @@ mod window_scope_contract_tests {
         assert!(reason.contains("drag, press_key and type_text"), "{reason}");
         assert!(!reason.contains("Re-snapshot"), "{reason}");
         // A popup whose elements another window holds keeps that route.
-        assert!(ax_window_unresolved_escalation(Some(77), true).contains("window_id 77's tree"));
+        assert!(
+            ax_window_unresolved_escalation(Some(77), true, None).contains("window_id 77's tree")
+        );
+    }
+
+    /// arunsanna/cua#33: the refusal names a readable window of the same app
+    /// as the next call instead of asking for the same read again.
+    #[test]
+    fn an_unresolved_window_names_a_readable_sibling() {
+        let reason = ax_window_unresolved_reason(13959, 76619, 6, None, None, Some(14025));
+        assert!(reason.starts_with("ax_window_unresolved: window_id 13959"));
+        assert!(
+            reason.contains("get_window_state with pid 76619 and window_id 14025"),
+            "{reason}"
+        );
+        let next = ax_window_unresolved_escalation(None, false, Some(14025));
+        assert!(
+            next.contains("get_window_state with window_id 14025"),
+            "{next}"
+        );
+        assert!(!next.contains("Re-snapshot"), "{next}");
+        // An alert blocks the app, so dismissing it stays the next action.
+        let panel = ax_window_unresolved_escalation(None, true, Some(14025));
+        assert!(panel.contains("call click with this window_id"), "{panel}");
+        // A popup's host window holds its elements; a sibling does not.
+        let popup = ax_window_unresolved_reason(501, 11, 1, None, Some(77), Some(78));
+        assert!(popup.contains("window_id 77"), "{popup}");
+        assert!(!popup.contains("window_id 78"), "{popup}");
     }
 
     /// A window that exists before its app answers accessibility is not an
