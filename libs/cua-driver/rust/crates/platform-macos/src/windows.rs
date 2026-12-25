@@ -849,10 +849,6 @@ fn modal_panel_in(windows: Vec<WindowDescription>, pid: i32) -> Option<WindowDes
 /// `AXWindows` leaves out (Terminal's alerts, arunsanna/cua#32). Accessibility
 /// can then never report it focused. False when `AXWindows` cannot be read.
 pub(crate) fn is_ax_less_modal_panel(pid: i32, window_id: u32) -> bool {
-    #[cfg(test)]
-    if (pid, window_id) == TEST_AX_LESS_PANEL {
-        return true;
-    }
     describe_window(window_id).is_some_and(|window| {
         ax_less_modal_panel_in(&window, pid, || {
             crate::ax::bindings::ax_window_ids_of_pid(pid)
@@ -860,20 +856,58 @@ pub(crate) fn is_ax_less_modal_panel(pid: i32, window_id: u32) -> bool {
     })
 }
 
-/// A `(pid, window_id)` no process or window has, which
-/// [`is_ax_less_modal_panel`] accepts so tests need no real alert.
-#[cfg(test)]
-pub(crate) const TEST_AX_LESS_PANEL: (i32, u32) = (i32::MAX, u32::MAX - 1);
-
 fn ax_less_modal_panel_in(
     window: &WindowDescription,
     pid: i32,
     ax_window_ids: impl FnOnce() -> Option<std::collections::HashSet<u32>>,
 ) -> bool {
-    window.pid == pid
-        && window.is_on_screen
-        && window.is_modal_panel()
+    visible_modal_panel_in(window, pid)
         && ax_window_ids().is_some_and(|ids| !ids.contains(&window.window_id))
+}
+
+/// Whether `window_id` is an on-screen modal panel of `pid`. Asks only
+/// WindowServer, so it holds for an app that does not answer accessibility.
+pub(crate) fn is_visible_modal_panel(pid: i32, window_id: u32) -> bool {
+    #[cfg(test)]
+    if (pid, window_id) == TEST_MODAL_PANEL {
+        return true;
+    }
+    describe_window(window_id).is_some_and(|window| visible_modal_panel_in(&window, pid))
+}
+
+fn visible_modal_panel_in(window: &WindowDescription, pid: i32) -> bool {
+    window.pid == pid && window.is_on_screen && window.is_modal_panel()
+}
+
+/// A `(pid, window_id)` no process or window has, which
+/// [`is_visible_modal_panel`] accepts so tests need no real alert.
+/// Accessibility cannot be read for it.
+#[cfg(test)]
+pub(crate) const TEST_MODAL_PANEL: (i32, u32) = (i32::MAX, u32::MAX - 1);
+
+/// Whether `window_id` is an on-screen modal panel of `pid` that keys and drags
+/// are not proven to reach: `AXWindows` leaves it out, or cannot be read and
+/// the panel is not the reported focus either (arunsanna/cua#32).
+pub(crate) fn is_unproven_modal_panel(
+    pid: i32,
+    window_id: u32,
+    ax_window_ids: impl FnOnce() -> Option<std::collections::HashSet<u32>>,
+) -> bool {
+    is_visible_modal_panel(pid, window_id)
+        && panel_unproven(window_id, ax_window_ids(), || {
+            crate::ax::bindings::focused_window_id_of_pid(pid)
+        })
+}
+
+fn panel_unproven(
+    window_id: u32,
+    ax_window_ids: Option<std::collections::HashSet<u32>>,
+    focused: impl FnOnce() -> Option<crate::ax::exact_target::AxWindowId>,
+) -> bool {
+    match ax_window_ids {
+        Some(ids) => !ids.contains(&window_id),
+        None => !focused().is_some_and(|window| window.is(window_id)),
+    }
 }
 
 /// Parse one CGWindowList description dictionary.
@@ -1759,6 +1793,29 @@ mod tests {
         assert!(!ax_less_modal_panel_in(panel, 11, || ids(&[])));
         assert!(!ax_less_modal_panel_in(&windows[1], 76619, || ids(&[])));
         assert!(!ax_less_modal_panel_in(&windows[4], 76619, || ids(&[])));
+
+        assert!(visible_modal_panel_in(panel, 76619));
+        assert!(!visible_modal_panel_in(panel, 11));
+        assert!(!visible_modal_panel_in(&windows[1], 76619));
+        assert!(!visible_modal_panel_in(&windows[4], 76619));
+    }
+
+    /// arunsanna/cua#32: with `AXWindows` unreadable, only the panel itself as
+    /// the reported focus proves where keys go.
+    #[test]
+    fn an_unreadable_window_list_leaves_a_modal_panel_unproven() {
+        use crate::ax::exact_target::AxWindowId;
+        let unproven = |ids: Option<&[u32]>, focused: Option<u32>| {
+            panel_unproven(13978, ids.map(|ids| ids.iter().copied().collect()), || {
+                focused.map(AxWindowId::window)
+            })
+        };
+        assert!(unproven(None, None));
+        assert!(unproven(None, Some(13959)));
+        assert!(!unproven(None, Some(13978)));
+        // A readable list decides alone.
+        assert!(unproven(Some(&[13959]), None));
+        assert!(!unproven(Some(&[13978]), None));
     }
 
     #[test]

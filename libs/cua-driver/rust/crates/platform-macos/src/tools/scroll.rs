@@ -660,7 +660,9 @@ impl super::backend::Native {
         }
 
         // From here on the scroll goes out as keys.
-        if let Some(refusal) = super::refuse_keys_to_ax_less_panel(pid, window_id).await {
+        if let Some(refusal) =
+            super::refuse_input_to_unproven_panel(super::KEYBOARD_INPUT, pid, window_id).await
+        {
             return refusal;
         }
         if !delivery_mode.is_foreground() {

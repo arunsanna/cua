@@ -1822,6 +1822,12 @@ fn delivery_proven(
     }
 }
 
+/// The error for HID input withheld because the target did not become the
+/// focus, with its [`focus_failure_hint`].
+fn hid_focus_refusal(hint: &str) -> String {
+    format!("exact target window did not become focused for foreground delivery{hint}")
+}
+
 /// A global HID event carries no pid. Require both the front process
 /// and its exact key window before handing over a single event.
 pub fn with_foreground_hid_activation(
@@ -1960,10 +1966,7 @@ fn with_activation(
         prepare()?;
         context.admit()?;
         if !exact && hid {
-            anyhow::ensure!(
-                proven(),
-                "exact target window did not become focused for foreground delivery"
-            );
+            anyhow::ensure!(proven(), hid_focus_refusal(&focus_failure_hint(pid, wid)));
         }
         deliver_then_repin_overlay(action)?;
         return Ok(true);
@@ -2069,11 +2072,7 @@ fn with_activation(
     let delivered = deliver_then_repin_overlay(|| {
         worker
             .validate(|| {
-                anyhow::ensure!(
-                    proven(),
-                    "exact target window did not become focused for foreground delivery{}",
-                    focus_failure_hint(pid, wid)
-                );
+                anyhow::ensure!(proven(), hid_focus_refusal(&focus_failure_hint(pid, wid)));
                 Ok(())
             })
             .and_then(|()| worker.run(action))
@@ -2103,7 +2102,7 @@ fn preserves_exact_existing_focus(
 mod tests {
     use super::{
         app_activation_record, blocking_window, delivery_proven, focus_failure_hint_from,
-        focus_record, foreground_turn, make_key_window_record, note_post_status,
+        focus_record, foreground_turn, hid_focus_refusal, make_key_window_record, note_post_status,
         preserves_exact_existing_focus, reset_windowserver_connection_invalid_for_test,
         sibling_holds_focus, windowserver_connection_invalid, FocusProof,
         WINDOWSERVER_INVALID_CONNECTION,
@@ -2180,6 +2179,16 @@ mod tests {
             assert!(hint.contains("must be dismissed first"), "{hint}");
             assert!(hint.contains("delivery_mode:\"foreground\""), "{hint}");
             assert!(!hint.contains("1394") && !hint.contains("13950"), "{hint}");
+            // Both HID branches of `with_activation` refuse with this text; the
+            // batch test `focus_holder_and_row_parsing` reads the same one.
+            let refusal = hid_focus_refusal(&hint);
+            assert!(
+                refusal.starts_with(
+                    "exact target window did not become focused for foreground delivery: \
+                     window_id 13978 \"\" of the same app holds focus: it is an alert"
+                ),
+                "{refusal}"
+            );
         }
     }
 

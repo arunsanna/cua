@@ -422,6 +422,13 @@ fn focus_holder_and_row_parsing() {
         ),
         Some(5256)
     );
+    // macOS names an alert the same way in every foreground HID refusal.
+    assert_eq!(
+        super::super::focus_holder(
+            "drag failed: exact target window did not become focused for foreground delivery: window_id 13978 \"\" of the same app holds focus: it is an alert or dialog that blocks the app and must be dismissed first"
+        ),
+        Some(13978)
+    );
     assert_eq!(
         super::super::focus_holder("exact target window did not become focused"),
         None

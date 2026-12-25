@@ -119,6 +119,9 @@ impl super::backend::Native {
             return window_id_required(fg);
         };
         let window_id = Some(wid);
+        if let Some(refusal) = super::refuse_input_to_unproven_panel("drag", pid, window_id).await {
+            return refusal;
+        }
         let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
             Ok(scale) => scale,
             Err(refusal) => return refusal,

@@ -990,33 +990,59 @@ fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollow
     }
 }
 
-/// The refusal of keys (with their focus click) for a modal panel that
-/// accessibility does not list.
-fn ax_less_panel_keys_refusal(window_id: u32) -> cua_driver_core::protocol::ToolResult {
+/// [`refuse_input_to_unproven_panel`]'s `input` for keys and their focus click.
+pub(crate) const KEYBOARD_INPUT: &str = "keyboard input";
+
+/// The refusal of `input` ("drag", [`KEYBOARD_INPUT`]) for a modal panel that
+/// accessibility does not show to be reachable.
+fn unproven_panel_refusal(input: &str, window_id: u32) -> cua_driver_core::protocol::ToolResult {
     pixel_route::foreground_unavailable(
-        "keyboard input",
+        input,
         window_id,
-        "it is an alert or dialog that accessibility does not list, so nothing proves that keys \
-         would reach it; dismiss it with click on its button instead (this window_id, the \
-         button's x,y and delivery_mode:\"foreground\")",
+        &format!(
+            "it is an alert or dialog that accessibility does not list, or its app did not \
+             answer accessibility, so nothing proves that the {input} would reach it; dismiss \
+             it with click on its button instead (this window_id, the button's x,y and \
+             delivery_mode:\"foreground\")"
+        ),
     )
 }
 
-/// [`ax_less_panel_keys_refusal`] when `window_id` is such a panel, in either
-/// delivery mode. type_text, press_key and scroll's keys ask before they
+/// [`unproven_panel_refusal`] when `window_id` is such a panel, in either
+/// delivery mode. type_text, press_key, scroll's keys and drag ask before they
 /// activate, click or post anything: a focus click would press the panel's
-/// button, and pid-routed keys go to whatever window is key.
-pub(crate) async fn refuse_keys_to_ax_less_panel(
+/// button, pid-routed keys go to whatever window is key, and a refused drag
+/// must not leave the app in front.
+pub(crate) async fn refuse_input_to_unproven_panel(
+    input: &str,
     pid: i32,
     window_id: Option<u32>,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
     let wid = window_id?;
-    cua_driver_core::desktop_state::spawn_blocking(move || {
-        crate::windows::is_ax_less_modal_panel(pid, wid)
-    })
-    .await
-    .unwrap_or(false)
-    .then(|| ax_less_panel_keys_refusal(wid))
+    panel_is_unproven(pid, wid, crate::ax::bindings::ax_window_ids_of_pid)
+        .await
+        .then(|| unproven_panel_refusal(input, wid))
+}
+
+/// [`crate::windows::is_unproven_modal_panel`] off the async threads. A check
+/// that fails has read nothing, so it is asked again as if `AXWindows` were
+/// unreadable; if that fails too, any visible modal panel is unproven.
+async fn panel_is_unproven(
+    pid: i32,
+    wid: u32,
+    ax_window_ids: fn(i32) -> Option<std::collections::HashSet<u32>>,
+) -> bool {
+    let check = |ax_window_ids: fn(i32) -> Option<std::collections::HashSet<u32>>| {
+        cua_driver_core::desktop_state::spawn_blocking(move || {
+            crate::windows::is_unproven_modal_panel(pid, wid, || ax_window_ids(pid))
+        })
+    };
+    match check(ax_window_ids).await {
+        Ok(unproven) => unproven,
+        Err(_) => check(|_| None)
+            .await
+            .unwrap_or_else(|_| crate::windows::is_visible_modal_panel(pid, wid)),
+    }
 }
 
 /// Keep an existing selection when the exact target already has focus.
@@ -1231,41 +1257,60 @@ mod pixel_focus_refusal_tests {
     }
 
     #[test]
-    fn keys_for_an_ax_less_panel_point_at_the_click_that_dismisses_it() {
-        let refusal = ax_less_panel_keys_refusal(13978);
-        assert_eq!(refusal.is_error, Some(true));
-        assert_eq!(
-            refusal.structured_content.as_ref().expect("structured")["code"],
-            "foreground_unavailable"
-        );
-        let text = first_text(&refusal);
-        assert!(text.contains("window 13978"), "{text}");
-        assert!(text.contains("dismiss it with click"), "{text}");
-        assert!(text.contains("delivery_mode:\"foreground\""), "{text}");
+    fn input_for_an_unproven_panel_points_at_the_click_that_dismisses_it() {
+        for input in [KEYBOARD_INPUT, "drag"] {
+            let refusal = unproven_panel_refusal(input, 13978);
+            assert_eq!(refusal.is_error, Some(true));
+            assert_eq!(
+                refusal.structured_content.as_ref().expect("structured")["code"],
+                "foreground_unavailable"
+            );
+            let text = first_text(&refusal);
+            assert!(text.starts_with(&format!("{input} failed")), "{text}");
+            assert!(text.contains(&format!("that the {input} would")), "{text}");
+            assert!(text.contains("window 13978"), "{text}");
+            assert!(text.contains("dismiss it with click"), "{text}");
+            assert!(text.contains("delivery_mode:\"foreground\""), "{text}");
+        }
     }
 
-    /// arunsanna/cua#32: the keys are refused with and without x,y. Were the
-    /// refusal missing, each call would still stop before any key: press_key on
-    /// the dead pid, type_text on its synthesis budget or the unread screenshot.
+    /// arunsanna/cua#32: keys, with and without x,y, and drags are refused. Were
+    /// the refusal missing, each call would still stop before any input:
+    /// press_key on the dead pid, type_text on its synthesis budget or the
+    /// unread screenshot, drag on the unread screenshot.
     #[tokio::test]
-    async fn keys_to_an_ax_less_panel_are_refused_before_delivery() {
+    async fn input_to_an_unproven_panel_is_refused_before_delivery() {
         use cua_driver_core::os_backend::Operation;
         let state = Arc::new(ToolState::new(false, true, None));
-        let (pid, wid) = crate::windows::TEST_AX_LESS_PANEL;
-        let expected = serde_json::to_value(ax_less_panel_keys_refusal(wid)).unwrap();
+        let (pid, wid) = crate::windows::TEST_MODAL_PANEL;
         for delivery_mode in ["foreground", "background"] {
             for point in [None, Some((12, 34))] {
-                for (operation, mut args) in [
+                for (operation, input, mut args) in [
                     (
                         Operation::TypeText,
+                        KEYBOARD_INPUT,
                         serde_json::json!({ "text": "a".repeat(1000), "delay_ms": 200 }),
                     ),
-                    (Operation::PressKey, serde_json::json!({ "key": "return" })),
+                    (
+                        Operation::PressKey,
+                        KEYBOARD_INPUT,
+                        serde_json::json!({ "key": "return" }),
+                    ),
+                    (
+                        Operation::Drag,
+                        "drag",
+                        serde_json::json!({ "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4 }),
+                    ),
                 ] {
+                    if point.is_some() && input == "drag" {
+                        continue;
+                    }
+                    let expected =
+                        serde_json::to_value(unproven_panel_refusal(input, wid)).unwrap();
                     args["pid"] = pid.into();
                     args["window_id"] = wid.into();
                     args["delivery_mode"] = delivery_mode.into();
-                    args["session"] = "ax-less-panel-keys".into();
+                    args["session"] = "unproven-panel-input".into();
                     if let Some((x, y)) = point {
                         args["x"] = x.into();
                         args["y"] = y.into();
@@ -1277,10 +1322,22 @@ mod pixel_focus_refusal_tests {
             }
         }
         // A window that is not such a panel, or no window, is not refused here.
-        assert!(refuse_keys_to_ax_less_panel(pid, Some(wid - 1))
-            .await
-            .is_none());
-        assert!(refuse_keys_to_ax_less_panel(pid, None).await.is_none());
+        for window_id in [Some(wid - 1), None] {
+            assert!(refuse_input_to_unproven_panel("drag", pid, window_id)
+                .await
+                .is_none());
+        }
+    }
+
+    /// The panel check itself dies: a visible modal panel is still refused, and
+    /// any other target is not.
+    #[tokio::test]
+    async fn a_failed_panel_check_refuses_only_a_modal_panel() {
+        let (pid, wid) = crate::windows::TEST_MODAL_PANEL;
+        assert!(panel_is_unproven(pid, wid, |_| panic!("check failed")).await);
+        assert!(!panel_is_unproven(pid, wid - 1, |_| panic!("check failed")).await);
+        // Accessibility lists the panel: its focus is checked at delivery.
+        assert!(!panel_is_unproven(pid, wid, |_| Some([u32::MAX - 1].into())).await);
     }
 
     #[tokio::test]

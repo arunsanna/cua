@@ -390,7 +390,9 @@ impl super::backend::Native {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
-        if let Some(refusal) = super::refuse_keys_to_ax_less_panel(pid, window_id).await {
+        if let Some(refusal) =
+            super::refuse_input_to_unproven_panel(super::KEYBOARD_INPUT, pid, window_id).await
+        {
             return refusal;
         }
 
