@@ -390,6 +390,11 @@ impl super::backend::Native {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        if let Some(refusal) =
+            super::refuse_input_to_unproven_panel(super::KEYBOARD_INPUT, pid, window_id).await
+        {
+            return refusal;
+        }
 
         if let Err(error) = validate_post_target(pid) {
             return delivery_failed(error);
