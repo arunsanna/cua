@@ -108,9 +108,9 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. Skip entries with kind "window_sharing_indicator" (macOS capture indicator) or "passive_popup" (a nonmodal popup such as autocomplete while another window keeps keyboard focus) when choosing an input window.
+List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. Skip entries with kind "window_sharing_indicator" (macOS capture indicator) or "passive_popup" (a nonmodal popup such as autocomplete while another window keeps keyboard focus) when choosing an input window. ax_resolvable false means get_window_state returns no tree for that window (ax_window_unresolved): choose one with true. It is omitted when unknown (another Space, or the app did not answer).
 
-Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, and kind on a sharing indicator or passive popup. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.
+Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, ax_resolvable, and kind on a sharing indicator or passive popup. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.
 
 **macOS parameters**
 
@@ -411,7 +411,7 @@ Effect: read-only. Platforms: macOS, Linux, Windows.
 
 Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. Prefer element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial.
 
-For window_id_not_found with stale_pid_alive=false refresh both IDs via list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.
+For window_id_not_found with stale_pid_alive=false refresh both IDs via list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another owner). For ax_app_launching retry the read. For ax_window_unresolved read ax_sibling_window_id when given. A popup's ax_host_window_id identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.
 
 For app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. Foreground input would reach the lock screen. px_frame_mismatch and px_capture_unavailable omit the image but leave AX data valid.
 
