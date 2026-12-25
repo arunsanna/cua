@@ -688,12 +688,12 @@ impl super::backend::Native {
                     && crate::windows::describe_window(window_id).is_some_and(|window| {
                         window.pid == pid && window.is_on_screen && window.is_modal_panel()
                     });
-                let sibling = match host {
-                    Some(_) => None,
-                    None => {
-                        crate::ax::window_listing::readable_sibling_bounded(pid, window_id).await
-                    }
-                };
+                let sibling = sibling_to_name(
+                    host,
+                    modal_panel,
+                    crate::ax::window_listing::readable_sibling_bounded(pid, window_id),
+                )
+                .await;
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,
@@ -1018,6 +1018,20 @@ fn degradation_for(
         return Degradation::AxTreeEmpty;
     }
     Degradation::None
+}
+
+/// The readable sibling an unresolved window's refusal names. An app popup has
+/// its host window instead, and a modal panel blocks the app until its button
+/// is clicked, so for those no sibling is looked up.
+async fn sibling_to_name(
+    host_window_id: Option<u32>,
+    modal_panel: bool,
+    lookup: impl std::future::Future<Output = Option<u32>>,
+) -> Option<u32> {
+    if host_window_id.is_some() || modal_panel {
+        return None;
+    }
+    lookup.await
 }
 
 fn ax_window_unresolved_reason(
@@ -1487,6 +1501,22 @@ mod window_scope_contract_tests {
         let popup = ax_window_unresolved_reason(501, 11, 1, None, Some(77), Some(78));
         assert!(popup.contains("window_id 77"), "{popup}");
         assert!(!popup.contains("window_id 78"), "{popup}");
+    }
+
+    /// #32: a modal alert blocks its app, so clicking its button is the only
+    /// advice even when the app has a readable window.
+    #[tokio::test]
+    async fn an_unresolved_modal_panel_names_no_sibling() {
+        let readable = || std::future::ready(Some(14025));
+        assert_eq!(sibling_to_name(None, false, readable()).await, Some(14025));
+        assert_eq!(sibling_to_name(Some(77), false, readable()).await, None);
+        let sibling = sibling_to_name(None, true, readable()).await;
+        assert_eq!(sibling, None);
+        let reason = ax_window_unresolved_reason(800, 11, 1, None, None, sibling);
+        assert!(!reason.contains("ax_sibling_window_id"), "{reason}");
+        let next = ax_window_unresolved_escalation(None, true, sibling);
+        assert!(next.contains("call click with this window_id"), "{next}");
+        assert!(!next.contains("get_window_state"), "{next}");
     }
 
     /// A window that exists before its app answers accessibility is not an
