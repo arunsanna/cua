@@ -1266,7 +1266,7 @@ fn remote_token_bytes(pid: i32, element_id: u64) -> [u8; 20] {
 /// # Safety
 ///
 /// `element` must be a valid AX element.
-unsafe fn cap_messaging_timeout(
+pub(super) unsafe fn cap_messaging_timeout(
     element: AXUIElementRef,
     deadline: std::time::Instant,
     ceiling: Option<f32>,

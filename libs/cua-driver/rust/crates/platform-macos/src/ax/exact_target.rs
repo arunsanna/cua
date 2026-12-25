@@ -27,7 +27,7 @@ use crate::windows::{describe_window, resolve_window_owner, WindowOwner};
 const MAX_ANCESTRY_DEPTH: usize = 40;
 
 /// Bounded sheet chain followed when mapping a sheet to its parent window.
-const MAX_SHEET_NESTING: usize = 8;
+pub(super) const MAX_SHEET_NESTING: usize = 8;
 
 /// Elements a search of the target window's subtree for a detached menu may
 /// visit (see [`in_menu_listed_by_window`]).
@@ -302,7 +302,7 @@ pub(crate) unsafe fn attached_sheets(window: AXUIElementRef) -> Vec<AXUIElementR
 /// # Safety
 ///
 /// `window` must be a valid `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn attached_sheet_ids(window: AXUIElementRef) -> Vec<u32> {
+unsafe fn attached_sheet_ids(window: AXUIElementRef) -> Vec<u32> {
     attached_sheets(window)
         .into_iter()
         .filter_map(|sheet| {

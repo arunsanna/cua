@@ -12,20 +12,22 @@
 //! process, and the app's other window references only when that list leaves a
 //! wanted window out.
 
+mod bounded;
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use super::bindings::{
-    ax_get_window_id, copy_ax_windows_or_error, copy_children_checked, copy_element_attr,
-    copy_string_attr, kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXIsProcessTrusted,
-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    ax_get_window_id, cap_messaging_timeout, copy_ax_windows_or_error, copy_children_checked,
+    copy_element_attr, copy_string_attr, kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError,
+    AXIsProcessTrusted, AXUIElementCreateApplication, AXUIElementRef,
 };
 use super::snapshot::RetainedElement;
 use crate::windows::WindowInfo;
 
-/// AX messaging timeout of each read, in seconds.
+/// AX messaging timeout of each read, in seconds, or the time left if shorter.
 const AX_TIMEOUT_S: f32 = 0.25;
 
 /// No new read starts once a process has taken this long.
@@ -72,37 +74,37 @@ impl AxWindowListing {
             if app.is_null() {
                 return Self::default();
             }
-            AXUIElementSetMessagingTimeout(app, AX_TIMEOUT_S);
             let deadline = Instant::now() + READ_BUDGET;
+            // Asked right before each read below. A copied element starts with
+            // the process default timeout, so each one needs its own cap.
+            let within = |element: AXUIElementRef| {
+                cap_messaging_timeout(element, deadline, Some(AX_TIMEOUT_S))
+            };
+            let raw = |element: &RetainedElement| element.as_ptr() as AXUIElementRef;
             let listing = collect(
                 wanted,
-                || own_all(copy_ax_windows_or_error(app)),
+                || within(app).then(|| own_all(copy_ax_windows_or_error(app)))?,
                 || {
-                    let mut exposed = own_all(copy_children_checked(app))?;
-                    for attribute in ["AXFocusedWindow", "AXMainWindow"] {
-                        exposed.extend(copy_element_attr(app, attribute).map(|window| own(window)));
-                    }
-                    Some(exposed)
+                    bounded::exposed(
+                        || within(app),
+                        || own_all(copy_children_checked(app)),
+                        |attribute| copy_element_attr(app, attribute).map(|window| own(window)),
+                    )
                 },
                 |element| {
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    let element = element.as_ptr() as AXUIElementRef;
-                    AXUIElementSetMessagingTimeout(element, AX_TIMEOUT_S);
-                    let role = copy_string_attr(element, "AXRole")?;
+                    let element = raw(element);
+                    let role = within(element).then(|| copy_string_attr(element, "AXRole"))??;
                     let is_window = matches!(role.as_str(), "AXWindow" | "AXSheet");
-                    Some((is_window, ax_get_window_id(element)))
+                    within(element).then(|| (is_window, ax_get_window_id(element)))
                 },
                 |window| {
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    // The lookup reads a timeout as "no sheets"; do not.
-                    let started = Instant::now();
-                    let ids =
-                        super::exact_target::attached_sheet_ids(window.as_ptr() as AXUIElementRef);
-                    (started.elapsed().as_secs_f32() < AX_TIMEOUT_S).then_some(ids)
+                    bounded::sheet_ids(
+                        window,
+                        |element| within(raw(element)),
+                        |element| own_all(copy_children_checked(raw(element))),
+                        |element| Some(copy_string_attr(raw(element), "AXRole")? == "AXSheet"),
+                        |element| ax_get_window_id(raw(element)),
+                    )
                 },
             );
             CFRelease(app as CFTypeRef);
