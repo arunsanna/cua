@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use super::bindings::{
-    ax_get_window_id, cap_messaging_timeout, copy_ax_windows_or_error, copy_children_checked,
-    copy_element_attr, copy_string_attr, kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError,
-    AXIsProcessTrusted, AXUIElementCreateApplication, AXUIElementRef,
+    ax_get_window_id, ax_get_window_id_checked, cap_messaging_timeout, copy_ax_windows_or_error,
+    copy_children_checked, copy_element_attr_checked, copy_string_attr,
+    kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXIsProcessTrusted,
+    AXUIElementCreateApplication, AXUIElementRef,
 };
 use super::snapshot::RetainedElement;
 use crate::windows::WindowInfo;
@@ -88,14 +89,19 @@ impl AxWindowListing {
                     bounded::exposed(
                         || within(app),
                         || own_all(copy_children_checked(app)),
-                        |attribute| copy_element_attr(app, attribute).map(|window| own(window)),
+                        |attribute| {
+                            let window = copy_element_attr_checked(app, attribute)?;
+                            Ok(window.map(|window| own(window)))
+                        },
                     )
                 },
                 |element| {
                     let element = raw(element);
-                    let role = within(element).then(|| copy_string_attr(element, "AXRole"))??;
-                    let is_window = matches!(role.as_str(), "AXWindow" | "AXSheet");
-                    within(element).then(|| (is_window, ax_get_window_id(element)))
+                    bounded::facts(
+                        || within(element),
+                        || copy_string_attr(element, "AXRole"),
+                        || ax_get_window_id_checked(element),
+                    )
                 },
                 |window| {
                     bounded::sheet_ids(
@@ -307,7 +313,7 @@ mod tests {
         )
     }
 
-    fn window(window_id: u32, pid: i32) -> WindowInfo {
+    pub(super) fn window(window_id: u32, pid: i32) -> WindowInfo {
         WindowInfo {
             window_id,
             pid,

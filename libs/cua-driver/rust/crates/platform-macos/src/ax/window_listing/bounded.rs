@@ -6,13 +6,35 @@
 //! the time left and says whether any is. Once none is, the answer is `None`,
 //! unknown, never the part that was read.
 
+use crate::ax::bindings::{kAXErrorCannotComplete, AXError};
 use crate::ax::exact_target::MAX_SHEET_NESTING;
+
+/// `None` when the app did not answer the read in time. Any other error is an
+/// answer: there is no such value.
+fn answered<T>(read: Result<Option<T>, AXError>) -> Option<Option<T>> {
+    match read {
+        Ok(value) => Some(value),
+        Err(error) if error == kAXErrorCannotComplete => None,
+        Err(_) => Some(None),
+    }
+}
+
+/// Whether an element's role is one a snapshot matches, and its CGWindowID.
+pub(super) fn facts(
+    within: impl Fn() -> bool,
+    role: impl FnOnce() -> Option<String>,
+    window_id: impl FnOnce() -> Result<Option<u32>, AXError>,
+) -> Option<(bool, Option<u32>)> {
+    let role = within().then(role)??;
+    let is_window = matches!(role.as_str(), "AXWindow" | "AXSheet");
+    Some((is_window, answered(within().then(window_id)?)?))
+}
 
 /// The app's children, focused window and main window.
 pub(super) fn exposed<E>(
     within: impl Fn() -> bool,
     children: impl FnOnce() -> Option<Vec<E>>,
-    reference: impl Fn(&str) -> Option<E>,
+    reference: impl Fn(&str) -> Result<Option<E>, AXError>,
 ) -> Option<Vec<E>> {
     if !within() {
         return None;
@@ -22,9 +44,9 @@ pub(super) fn exposed<E>(
         if !within() {
             return None;
         }
-        exposed.extend(reference(attribute));
+        exposed.extend(answered(reference(attribute))?);
     }
-    // A reference that ran out of time reads as absent.
+    // With no time left, none of these could be asked what it is.
     within().then_some(exposed)
 }
 
@@ -74,7 +96,10 @@ pub(super) fn sheet_ids<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ax::bindings::{kAXErrorIllegalArgument, kAXErrorNoValue};
+    use crate::ax::window_listing::{collect, tests::window as window_info};
     use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
 
     /// A fake AX element: CGWindowID, whether it is a sheet, its children.
     #[derive(Clone)]
@@ -182,13 +207,13 @@ mod tests {
                 },
                 |attribute| {
                     reads.borrow_mut().push(attribute.to_owned());
-                    Some(2)
+                    Ok(Some(2))
                 },
             );
             assert_eq!(answer, None, "after {budget} reads");
             assert_eq!(reads.into_inner(), all[..budget], "after {budget} reads");
         }
-        let main_only = |attribute: &str| (attribute == "AXMainWindow").then_some(2);
+        let main_only = |attribute: &str| Ok((attribute == "AXMainWindow").then_some(2));
         assert_eq!(
             exposed(|| true, || Some(vec![1]), main_only),
             Some(vec![1, 2])
@@ -199,7 +224,7 @@ mod tests {
             || None::<Vec<u32>>,
             |_| {
                 asked.set(true);
-                None
+                Ok(None)
             },
         );
         assert_eq!(unanswered, None);
@@ -207,5 +232,50 @@ mod tests {
             !asked.get(),
             "an app that did not answer is not asked again"
         );
+    }
+
+    #[test]
+    fn a_reference_read_that_timed_out_is_unknown() {
+        for failing in ["AXFocusedWindow", "AXMainWindow"] {
+            let read = |error: AXError| {
+                exposed(
+                    || true,
+                    || Some(vec![1]),
+                    |attribute| {
+                        if attribute == failing {
+                            Err(error)
+                        } else {
+                            Ok(Some(2))
+                        }
+                    },
+                )
+            };
+            assert_eq!(read(kAXErrorCannotComplete), None, "{failing}");
+            // An app without such a window answered.
+            assert_eq!(read(kAXErrorNoValue), Some(vec![1, 2]), "{failing}");
+        }
+    }
+
+    /// Windows 1 and 2 are in `AXWindows`; the id read of window 2 fails.
+    #[test]
+    fn a_window_id_read_that_timed_out_is_unknown() {
+        let listing = |error: AXError| {
+            collect(
+                &[1, 2],
+                || Some(vec![Ok(Some(1)), Err(error)]),
+                || Some(Vec::new()),
+                |id| facts(|| true, || Some("AXWindow".to_owned()), || *id),
+                |_| Some(Vec::new()),
+            )
+        };
+        let timed_out = listing(kAXErrorCannotComplete);
+        assert_eq!(timed_out.listed, None);
+        assert_eq!(timed_out.resolves(&window_info(1, 1)), Some(true));
+        assert_eq!(timed_out.resolves(&window_info(2, 1)), None);
+
+        // Any other error is an answer: that element has no CGWindowID.
+        let no_id = listing(kAXErrorIllegalArgument);
+        assert_eq!(no_id.listed, Some(HashSet::from([1])));
+        assert_eq!(no_id.resolves(&window_info(2, 1)), Some(false));
     }
 }

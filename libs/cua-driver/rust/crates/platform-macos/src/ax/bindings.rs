@@ -866,17 +866,32 @@ pub unsafe fn copy_element_attr(
     element: AXUIElementRef,
     attr_name: &str,
 ) -> Option<AXUIElementRef> {
+    copy_element_attr_checked(element, attr_name).ok().flatten()
+}
+
+/// Like [`copy_element_attr`], but keeps the error of a failed read.
+///
+/// # Safety
+///
+/// As for [`copy_element_attr`].
+pub(super) unsafe fn copy_element_attr_checked(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<Option<AXUIElementRef>, AXError> {
     let attr = CFStr::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
-    if err != kAXErrorSuccess || value.is_null() {
-        return None;
+    if err != kAXErrorSuccess {
+        return Err(err);
+    }
+    if value.is_null() {
+        return Ok(None);
     }
     if core_foundation::base::CFGetTypeID(value) != AXUIElementGetTypeID() {
         CFRelease(value);
-        return None;
+        return Ok(None);
     }
-    Some(value as AXUIElementRef)
+    Ok(Some(value as AXUIElementRef))
 }
 
 /// Whether `element` answers a read of `attr_name` with no value or as
@@ -1115,13 +1130,23 @@ fn choose_accessibility_opt_in(
 ///
 /// `element` must be a valid, live window `AXUIElementRef`.
 pub unsafe fn ax_get_window_id(element: AXUIElementRef) -> Option<u32> {
+    ax_get_window_id_checked(element).ok().flatten()
+}
+
+/// Like [`ax_get_window_id`], but keeps the error of a failed read.
+///
+/// # Safety
+///
+/// As for [`ax_get_window_id`].
+pub(super) unsafe fn ax_get_window_id_checked(
+    element: AXUIElementRef,
+) -> Result<Option<u32>, AXError> {
     let mut wid: u32 = 0;
     let err = _AXUIElementGetWindow(element, &mut wid);
-    if err == kAXErrorSuccess && wid != 0 {
-        Some(wid)
-    } else {
-        None
+    if err != kAXErrorSuccess {
+        return Err(err);
     }
+    Ok((wid != 0).then_some(wid))
 }
 
 /// Read the `AXWindows` attribute of an application element.
