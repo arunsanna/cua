@@ -62,7 +62,7 @@ PLIST
 To authorize attachment to an existing browser profile at **every** start,
 add `<string>--grant</string>` and `<string>existing-profile</string>` as two
 entries after `serve`. Only add grants you intend to keep. Put other launch
-settings such as `CUA_DRIVER_FAST_PATH` in `EnvironmentVariables`.
+settings such as `CUA_DRIVER_BATCH_PACING` in `EnvironmentVariables`.
 
 Stop any manually started daemon with `cua-driver stop`, then load the job:
 
@@ -211,7 +211,9 @@ cua-driver update --apply
 ```
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache). The `check_for_update` MCP tool runs the same check.
+1-hour cache). The `check_for_update` MCP tool runs the same check. If the
+lookup fails, `error` gives the reason, and `latest_version` keeps the last
+cached answer when there is one.
 `update --apply` runs the canonical installer. On macOS it reloads the active
 LaunchAgent above with its saved arguments and environment. An unloaded job
 stays unloaded. For other setups, restart the daemon with your usual start
@@ -285,12 +287,16 @@ instead of `null`, and the always-empty `windows: []` is gone. The typed SDKs
 already treat them as optional. For an app's windows, call
 `list_windows({app: "Name"})`.
 
-`tools/list` also grows by one: `run_script` (sandboxed JavaScript that drives
-the driver's own tools in one call) is on by default. Client allowlists and
-tool-count checks need the new name. Turn it off with
-`CUA_DRIVER_DISABLE_RUN_SCRIPT=1` or `"disable_run_script": true` in
-`~/.cua-driver/config.json`; the old opt-in `CUA_DRIVER_EXPERIMENTAL_SCRIPT=1`
-is no longer needed and is ignored.
+### Before updating to a release without `run_script`
+
+The `run_script` tool and its sandboxed JavaScript engine are gone, so
+`tools/list` is one tool shorter. Remove the name from client allowlists and
+tool-count checks. Send a fixed list of actions with `run_steps`, and keep
+loops, branches and retries in your own client code. `CUA_DRIVER_DISABLE_RUN_SCRIPT`,
+`CUA_DRIVER_EXPERIMENTAL_SCRIPT`, `"disable_run_script"` and
+`"experimental_script"` no longer do anything and can be deleted. Refusals also
+no longer end with a `Next:` line: the message itself says what to do next, and
+`hint` and `next_call` appear only when the tool has more to add.
 
 ### Before updating to token-only element targeting
 

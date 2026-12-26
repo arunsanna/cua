@@ -4,16 +4,18 @@
 use cua_driver_core::protocol::ToolResult;
 
 use super::impl_::{
-    background_key_route, focus_by_pixel, focus_hyprland_foreground, focus_nested_inject_target,
-    foreground_budget, foreground_hyprland_action, foreground_hyprland_key,
-    foreground_hyprland_refusal, hyprland_foreground, inject_terminal_input, input_error_result,
-    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    key_route_result, keys_refused_for_focused_app_while_action_runs,
-    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
-    spawn_blocking_bounded, split_key_combo, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_keyboard_background,
+    background_key_route, focus_by_pixel, focus_nested_inject_target, foreground_budget,
+    inject_terminal_input, input_error_result, key_route_result,
+    keys_refused_for_focused_app_while_action_runs, position_named_session_keyboard_cursor,
+    prove_token_element, resolve_cursor_key, spawn_blocking_bounded, split_key_combo,
+    stale_observed_element, unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute,
+};
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    Action,
+    DeliveryRoute::{Background, Foreground},
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -80,36 +82,36 @@ impl super::backend::Native {
     ) -> ToolResult {
         let resolved_element_index = input.index();
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Key { key, modifiers, .. } = action;
         if desktop {
             let display = key.clone();
             if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;
             }
-            position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
+            position_named_session_keyboard_cursor(&self.state, &call, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
             let path = if wayland { "wayland_focused" } else { "xtest" };
             let result =
-                spawn_blocking_bounded("desktop press_key", foreground_budget(1), move || {
+                spawn_blocking_bounded("desktop press_key", foreground_budget(1), move |req| {
                     if wayland && modifiers.is_empty() {
-                        crate::wayland::press_key_focused(&key)
+                        crate::wayland::press_key_focused(req, &key).map(drop)
                     } else if wayland {
                         let mut keys = modifiers;
                         keys.push(key);
-                        crate::wayland::hotkey_focused(&keys)
+                        crate::wayland::hotkey_focused(req, &keys).map(drop)
                     } else {
                         let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_key_xtest(&key, &refs)
+                        crate::input::send_key_xtest(req, &key, &refs)
                     }
                 })
                 .await;
@@ -140,32 +142,27 @@ impl super::backend::Native {
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
 
-        if isolated_hyprland_background(delivery) {
+        let seat = seat_input::route(delivery);
+        if seat == Some(Background) {
             if xid_opt.is_none() {
-                return isolated_hyprland_refusal(
+                return seat_input::refusal(
+                    Background,
                     "an exact window_id is required for isolated keys",
                 );
             }
-            if resolved_element_index.is_some()
-                || args.get("x").is_some()
-                || args.get("y").is_some()
-            {
-                return isolated_hyprland_refusal(
+            if resolved_element_index.is_some() || point.is_some() {
+                return seat_input::refusal(
+                    Background,
                     "isolated keys address the exact top-level; first click the child explicitly",
                 );
             }
-            position_named_session_keyboard_cursor(&self.state, &args, pid, xid, None, None, false)
+            position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, false)
                 .await;
-            return isolated_hyprland_action(
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Key {
-                    key,
-                    modifiers: mods,
-                },
-            )
-            .await;
+            let action = Action::Key {
+                key,
+                modifiers: mods,
+            };
+            return seat_input::send_action(&call, pid, xid, Background, action).await;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
@@ -187,23 +184,23 @@ impl super::backend::Native {
             return refusal;
         }
 
-        if hyprland_foreground(delivery) {
+        if seat == Some(Foreground) {
             if xid_opt.is_none() {
-                return foreground_hyprland_refusal("an exact window_id is required");
+                return seat_input::refusal(Foreground, "an exact window_id is required");
             }
-            let action = match foreground_hyprland_key(key, mods) {
+            let action = match seat_input::chord(key, mods) {
                 Ok(action) => action,
                 Err(error) => return error,
             };
             if let Err(error) =
-                focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), point).await
+                seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
             if point.is_none() {
                 position_named_session_keyboard_cursor(
                     &self.state,
-                    &args,
+                    &call,
                     pid,
                     xid,
                     token.clone(),
@@ -212,12 +209,12 @@ impl super::backend::Native {
                 )
                 .await;
             }
-            return foreground_hyprland_action(&args, pid, xid, action).await;
+            return seat_input::send_action(&call, pid, xid, Foreground, action).await;
         }
 
         position_named_session_keyboard_cursor(
             &self.state,
-            &args,
+            &call,
             pid,
             xid,
             token.clone(),
@@ -230,7 +227,7 @@ impl super::backend::Native {
         // Preserve legacy modifiers by promoting the request to a chord.
         if crate::wayland::is_inject_mode() {
             if let Err(error) =
-                focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), point).await
+                focus_nested_inject_target(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
@@ -238,13 +235,17 @@ impl super::backend::Native {
                 None => {
                     let key_w = key.clone();
                     cua_driver_core::desktop_state::spawn_blocking(move || {
-                        crate::wayland::inject_press_key(pid, xid, &key_w)
+                        crate::wayland::inject_press_key(
+                            crate::input::Request::default(),
+                            pid,
+                            &key_w,
+                        )
                     })
                     .await
                 }
                 Some(chord) => {
                     cua_driver_core::desktop_state::spawn_blocking(move || {
-                        crate::wayland::inject_hotkey(pid, xid, &chord)
+                        crate::wayland::inject_hotkey(crate::input::Request::default(), pid, &chord)
                     })
                     .await
                 }
@@ -265,7 +266,7 @@ impl super::backend::Native {
                 Some(xid),
                 point,
                 delivery.is_foreground(),
-                &args,
+                &call,
             )
             .await
             {
@@ -282,32 +283,33 @@ impl super::backend::Native {
             let key_w = key.clone();
             let chord = press_key_chord(&mods, &key);
             let element = token.clone();
-            let result = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
+            let result = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
                 crate::interaction::with_target_foreground(
+                    req,
                     pid,
                     xid,
                     crate::interaction::session_policy().key,
-                    || {
+                    |req| {
                         if let Some(element) = &element {
-                            if !crate::atspi::focus_token(pid, element)? {
+                            if !crate::atspi::focus_token(req, pid, element)? {
                                 anyhow::bail!(
                                     "AT-SPI Component.GrabFocus returned false for element {}",
                                     element.index
                                 );
                             }
                         }
-                        crate::wayland::keyboard_route::tracked(|| match chord {
-                            Some(keys) => crate::wayland::hotkey_focused(&keys),
-                            None => crate::wayland::press_key_focused(&key_w),
-                        })
+                        match chord {
+                            Some(keys) => crate::wayland::hotkey_focused(req, &keys),
+                            None => crate::wayland::press_key_focused(req, &key_w),
+                        }
                     },
                 )
             })
             .await;
             return match result {
-                Ok(Ok(((), route))) => ToolResult::text(format!(
+                Ok(Ok(route)) => ToolResult::text(format!(
                     "Pressed key '{key}'{}.",
-                    crate::wayland::keyboard_route::via(route)
+                    crate::wayland::keyboard_route::via(Some(route))
                 )),
                 Ok(Err(e)) => resolved_element_index
                     .and_then(|idx| stale_observed_element("press_key", idx, &e))
@@ -321,8 +323,8 @@ impl super::backend::Native {
         // and that restack inside the transaction would revoke its own proof.
         if let Some(element) = token.as_ref().filter(|_| delivery.is_foreground()).cloned() {
             let element_index = element.index;
-            let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
-                crate::atspi::focus_token(pid, &element)
+            let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
+                crate::atspi::focus_token(req, pid, &element)
             })
             .await;
             match focused {
@@ -341,7 +343,7 @@ impl super::backend::Native {
         }
 
         let key_for_task = key.clone();
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         // Foreground delivery is one atomic activate-and-XTest transaction.
         // A preceding PX click establishes internal widget focus and gives the
         // prior top-level back; this transaction activates the target again,
@@ -350,7 +352,7 @@ impl super::backend::Native {
         let result = spawn_blocking_bounded(
             "press_key",
             foreground_budget(1),
-            move || -> anyhow::Result<KeyRoute> {
+            move |req| -> anyhow::Result<KeyRoute> {
                 if resolved_element_index.is_none()
                     && mods.is_empty()
                     && is_enter_key(&key_for_task)
@@ -367,17 +369,18 @@ impl super::backend::Native {
                 // else direct XSendEvent for apps that accept it.
                 if deliver_fg {
                     return crate::interaction::with_x11_foreground(
+                        req,
                         xid,
                         crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().key,
-                        || crate::input::send_key_xtest(&key_for_task, &m),
+                        |req| crate::input::send_key_xtest(req, &key_for_task, &m),
                     )
                     .map(|((), report)| KeyRoute::Foreground(report));
                 }
                 background_key_route(
+                    req,
                     &cursor_id,
-                    pid,
-                    xid,
+                    cua_driver_core::desktop_state::Window { pid, id: xid },
                     px_target,
                     &key_for_task,
                     &m,
