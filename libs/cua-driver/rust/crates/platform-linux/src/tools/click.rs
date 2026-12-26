@@ -1,29 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, tool_args::ArgsExt as _};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
-
-use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords, coordinate_scale,
-    desktop_click_awaits_cursor_arrival, desktop_frame_requested, desktop_frame_unmapped,
-    desktop_input_space, desktop_to_window_local, element_is_menu_role, element_needs_real_click,
-    element_screen_center, foreground_budget, foreground_hyprland_action,
-    foreground_hyprland_refusal, foreground_structured, hyprland_foreground, input_error_result,
-    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    isolated_hyprland_result, isolated_hyprland_task_error,
+    desktop_click_awaits_cursor_arrival, desktop_frame_unmapped, desktop_input_space,
+    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
+    foreground_budget, foreground_structured, input_error_result,
     keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    named_session_cursor_key, non_ax_escalation, note_action_still_running, parse_mouse_button,
-    prepare_desktop_click_cursor, prove_token_element, push_evidence, refuse_if_disabled,
-    require_point_args, resolve_cursor_key, resolve_element_local_coords,
-    reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
-    spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
+    non_ax_escalation, note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
+    prove_token_element, push_evidence, refuse_if_disabled, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
+    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
     unavailable_chromium_background, unavailable_wayland_focused_input_background,
     window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
     x11_pixel_click_no_focus_steal, AimedPoint, PointerRoute, ToolState,
+};
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    self, Action,
+    DeliveryRoute::{Background, Foreground},
 };
 
 #[cfg(test)]
@@ -89,8 +88,8 @@ async fn reveal_element_click_placement(
 mod token_window_scope_tests {
     use super::{element_click_placement, stale_observed_element, token_element_for};
     use crate::atspi::native::{window_element_membership, ObjectRef};
-    use crate::atspi::snapshot::{cached_element, forget_window, update_snapshot, CachedElement};
-    use crate::atspi::{AtspiIdentity, AtspiNode, Snapshots, TokenElement, WindowProof};
+    use crate::atspi::snapshot::{cached_element, registered_store, AtspiSnapshot, CachedElement};
+    use crate::atspi::{AtspiIdentity, AtspiNode, TokenElement};
     use cua_driver_core::element_token::{token_for, ResolvedElement};
     use cua_driver_core::protocol::ToolResult;
 
@@ -163,16 +162,16 @@ mod token_window_scope_tests {
     #[test]
     fn an_unproven_window_element_refuses_before_dispatch() {
         // The membership walk no longer finds the element in window 2's scope.
-        let proven = |membership: anyhow::Result<()>| membership.map(|()| WindowProof::Proven);
-        let unproven = proven(window_element_membership(Some(0), None, || false));
+        let scoped = |membership: anyhow::Result<()>| membership.map(|()| true);
+        let unproven = scoped(window_element_membership(Some(0), None, || false));
         let refusal =
             token_element_for("click", 2, 3, observed("/a"), unproven).expect_err("refused");
         assert_eq!(refusal_code(&refusal), "window_scope_unproven");
-        let gone = proven(window_element_membership(None, Some(0), || true));
+        let gone = scoped(window_element_membership(None, Some(0), || true));
         let refusal =
             token_element_for("type_text", 2, 3, observed("/a"), gone).expect_err("refused");
         assert_eq!(refusal_code(&refusal), "window_scope_unproven");
-        assert!(token_element_for("click", 2, 3, observed("/a"), Ok(WindowProof::Proven)).is_ok());
+        assert!(token_element_for("click", 2, 3, observed("/a"), Ok(true)).is_ok());
     }
 
     #[test]
@@ -194,12 +193,11 @@ mod token_window_scope_tests {
 
     #[test]
     fn a_proven_token_dispatches_to_its_own_element_while_another_window_is_retained() {
-        // Both windows' snapshots are retained: in the runtime store and in the
-        // (pid, window) side index.
-        let snapshots = Snapshots::new();
+        // Both windows' snapshots are retained.
+        let snapshots = registered_store("token-window-scope");
         let tokens =
             [(WINDOW_A, "/window_a/text"), (WINDOW_B, "/window_b/text")].map(|(window, path)| {
-                let payload = update_snapshot(PID, window, &[text_field(path)], &[]);
+                let payload = AtspiSnapshot::from_nodes_with_bounds(&[text_field(path)], &[]);
                 (snapshots.publish(PID as i32, window, payload), window, path)
             });
         let mut pid_only = Vec::new();
@@ -209,14 +207,14 @@ mod token_window_scope_tests {
                 window_id,
                 element_index,
                 element,
+                ..
             }) = snapshots.resolve(PID as i32, &args)
             else {
                 panic!("the token for window {window} resolves to its element");
             };
             assert_eq!(window_id, window);
             // The fresh walk scoped to the window finds the observed identity.
-            let proof =
-                window_element_membership(Some(0), Some(0), || true).map(|()| WindowProof::Proven);
+            let proof = window_element_membership(Some(0), Some(0), || true).map(|()| true);
             let token = token_element_for("type_text", window_id, element_index, element, proof)
                 .expect("membership proven");
             // Text, focus, value and scroll dispatch address this object.
@@ -227,15 +225,13 @@ mod token_window_scope_tests {
         // The PID-only lookup the earlier dispatch used gives both tokens the same
         // window's element, so it acted on the wrong window for one of them.
         assert_eq!(pid_only[0], pid_only[1]);
-        forget_window(PID, WINDOW_A);
-        forget_window(PID, WINDOW_B);
     }
 
     #[test]
     fn a_gone_observed_object_refuses_as_a_stale_token() {
         let mut gone = observed("/window_b/text");
         gone.object_ref = None;
-        let token = TokenElement::new(INDEX, gone, WindowProof::Proven);
+        let token = TokenElement::new(INDEX, gone, true);
         let error = token.object().expect_err("no D-Bus address");
         let refusal = stale_observed_element("type_text", INDEX, &error).expect("stale");
         assert_eq!(
@@ -255,7 +251,7 @@ mod element_click_cursor_tests {
         reveal_element_click_placement, ToolState,
     };
     use crate::atspi::snapshot::CachedElement;
-    use crate::atspi::{AtspiIdentity, TokenElement, WindowProof};
+    use crate::atspi::{AtspiIdentity, TokenElement};
     use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
     use cua_driver_core::cursor_hook::{set_cursor_hook_fn, CursorHookEvent};
     use cua_driver_core::tool::Tool;
@@ -279,7 +275,7 @@ mod element_click_cursor_tests {
                 in_web_content: false,
                 bounds,
             },
-            WindowProof::Proven,
+            true,
         )
     }
 
@@ -531,11 +527,8 @@ async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
         .unwrap();
 
         assert!(Dispatch::current().check().is_ok());
-        spawn_blocking_bounded("element click", Duration::from_secs(3), move || {
-            assert!(
-                crate::interaction::operation_deadline(Duration::from_secs(3))
-                    > Instant::now() + Duration::from_secs(2)
-            );
+        spawn_blocking_bounded("element click", Duration::from_secs(3), move |req| {
+            assert!(req.deadline(Duration::from_secs(3)) > Instant::now() + Duration::from_secs(2));
             let fallback = Worker::begin(target, prior, Mode::Background, |_| Ok(()))?;
             fallback.validate(|| Ok(()))?;
             fallback.run(|| Ok(()))
@@ -545,9 +538,12 @@ async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
         .unwrap();
 
         Dispatch::current().interrupt("test cleanup");
-        assert!(crate::interaction::operation_deadline(Duration::from_secs(3)) <= Instant::now());
+        assert!(
+            cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_secs(3))
+                <= Instant::now()
+        );
         let detached = tokio::task::spawn_blocking(|| {
-            crate::interaction::operation_deadline(Duration::from_secs(3))
+            cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_secs(3))
         })
         .await
         .unwrap();
@@ -787,15 +783,17 @@ impl super::backend::Native {
                 let result = spawn_blocking_bounded(
                     "foreground element click",
                     foreground_budget(0),
-                    move || {
+                    move |req| {
                         let modifier_refs: Vec<&str> =
                             modifier_owned.iter().map(String::as_str).collect();
                         crate::interaction::with_x11_foreground(
+                            req,
                             xid,
                             crate::input::ForegroundOptions::pointer(),
                             crate::interaction::session_policy().click,
-                            || {
+                            |req| {
                                 crate::input::send_click_xtest_desktop_with_modifiers(
+                                    req,
                                     sx.round() as i32,
                                     sy.round() as i32,
                                     button,
@@ -847,7 +845,8 @@ impl super::backend::Native {
                 let Some(xid) = xid else {
                     return ToolResult::error(format!(
                         "click: element [{idx}] (pid {pid}) has no usable on-screen bounds \
-                         ({reason}) and pid {pid} has no window to activate; no input was sent."
+                         ({reason}) and pid {pid} has no window to activate; no input was sent. \
+                         Read the window again with get_window_state."
                     ))
                     .with_structured(json!({
                         "code": "element_bounds_unavailable",
@@ -885,12 +884,13 @@ impl super::backend::Native {
                 let result = spawn_blocking_bounded(
                     "foreground element action",
                     foreground_budget(0),
-                    move || {
+                    move |req| {
                         crate::interaction::with_x11_foreground(
+                            req,
                             xid,
                             crate::input::ForegroundOptions::pointer(),
                             crate::interaction::session_policy().click,
-                            || crate::atspi::perform_action_observed(&observed_for_ax),
+                            |req| crate::atspi::perform_action_observed(req, &observed_for_ax),
                         )
                     },
                 )
@@ -1112,23 +1112,22 @@ impl super::backend::Native {
     ) -> ToolResult {
         use cua_driver_core::os_backend::{Click, Input};
         let Input {
-            args,
+            call,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
             action:
                 Click {
                     button,
                     count,
                     modifiers,
-                    capture_id: capture_id_arg,
                     ..
                 },
         } = input;
-        let cursor_id = resolve_cursor_key(&args);
+        let delivery = call.delivery;
+        let cursor_id = resolve_cursor_key(&call);
         let button = parse_mouse_button(&button);
         if desktop {
             let (x, y) = point.expect("desktop click requires a point");
@@ -1145,11 +1144,11 @@ impl super::backend::Native {
                     return ToolResult::error(format!("desktop-scope click failed: {error}"))
                 }
             };
-            let (action_x, action_y) = if let Some(capture_id) = args.opt_str("capture_id") {
+            let (action_x, action_y) = if let Some(capture_id) = call.capture_id.as_deref() {
                 match crate::capture_action_frame::admit_desktop_click(
                     &self.state.capture_service,
-                    &args,
-                    &capture_id,
+                    &call,
+                    capture_id,
                     x,
                     y,
                 ) {
@@ -1200,7 +1199,7 @@ impl super::backend::Native {
             if let Err(error) = arrival {
                 return ToolResult::error(error.to_string());
             }
-            let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
+            let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move |req| {
                 if crate::wayland::is_wayland() && !modifiers.is_empty() {
                     anyhow::bail!(
                         "modified desktop clicks are unavailable on native Wayland: \
@@ -1208,7 +1207,14 @@ impl super::backend::Native {
                     );
                 }
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::routes::routes().click_desktop(&space, (sx, sy), n, button, &modifier_refs)
+                crate::desktop::desktop().click_desktop(
+                    req,
+                    &space,
+                    (sx, sy),
+                    n,
+                    button,
+                    &modifier_refs,
+                )
             })
             .await;
             if matches!(&r, Ok(Ok(()))) {
@@ -1247,7 +1253,7 @@ impl super::backend::Native {
                 return refusal;
             }
         }
-        let isolated_background = isolated_hyprland_background(delivery);
+        let seat = seat_input::route(delivery);
         let window_id_resolved = window_id;
         let token = match prove_token_element(pid, &resolved, "click").await {
             Ok(token) => token,
@@ -1319,9 +1325,9 @@ impl super::backend::Native {
             // that route before applying its background synthetic-input gate.
             // Plain Hyprland foreground clicks also retain semantic activation
             // for offscreen controls; other pointer gestures need raw input.
-            let foreground_hyprland = hyprland_foreground(delivery);
-            if foreground_hyprland && window_id_resolved.is_none() {
-                return foreground_hyprland_refusal(
+            if seat == Some(Foreground) && window_id_resolved.is_none() {
+                return seat_input::refusal(
+                    Foreground,
                     "an exact window_id or window-bound element token is required",
                 );
             }
@@ -1389,12 +1395,21 @@ impl super::backend::Native {
                         // toplevel) or map a dialog mutter then focuses.
                         // Snapshot, act, restore.
                         Some(pid) => crate::input::focus_guard::accessibility(
+                            crate::input::Request::default(),
                             pid,
                             window_id_resolved.unwrap_or_default(),
-                            || Ok(crate::atspi::perform_action_observed(&observed_for_ax)),
+                            || {
+                                Ok(crate::atspi::perform_action_observed(
+                                    crate::input::Request::default(),
+                                    &observed_for_ax,
+                                ))
+                            },
                         ),
                         None => Ok((
-                            crate::atspi::perform_action_observed(&observed_for_ax),
+                            crate::atspi::perform_action_observed(
+                                crate::input::Request::default(),
+                                &observed_for_ax,
+                            ),
                             None,
                         )),
                     }),
@@ -1446,7 +1461,9 @@ impl super::backend::Native {
                     }
                     // AT-SPI errors can arrive after dispatch. Do not introduce a
                     // primary-seat replay when its semantic outcome is uncertain.
-                    Err(_) if foreground_hyprland => return foreground_ax_click_unknown(pid, idx),
+                    Err(_) if seat == Some(Foreground) => {
+                        return foreground_ax_click_unknown(pid, idx)
+                    }
                     // A doAction that failed after it was sent may have clicked: a
                     // pointer click on top of it would click twice.
                     Err(error) if crate::atspi::input_may_have_landed(&error) => {
@@ -1462,75 +1479,42 @@ impl super::backend::Native {
                     return input_error_result(error);
                 }
             }
-            if foreground_hyprland {
+            if let Some(route) = seat {
                 if !modifiers.is_empty() {
-                    return foreground_hyprland_refusal("modified clicks are unsupported");
+                    return seat_input::refusal(
+                        route,
+                        match route {
+                            Foreground => "modified clicks are unsupported",
+                            Background => {
+                                "modified element clicks are unavailable on native Wayland: \
+                                 isolated input does not carry pointer modifier state"
+                            }
+                        },
+                    );
                 }
                 let Some(xid) = window_id_resolved else {
-                    return foreground_hyprland_refusal(
+                    return seat_input::refusal(
+                        route,
                         "an exact window_id or window-bound element token is required",
                     );
                 };
-                let point = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    resolve_element_local_coords(pid, &token, Some(xid))
-                })
-                .await;
-                let (x, y) = match point {
-                    Ok(Ok((_, x, y))) => (x, y),
-                    _ => {
-                        return foreground_hyprland_refusal(
-                            "could not resolve exact element coordinates",
-                        )
-                    }
+                let click = move || {
+                    resolve_element_local_coords(pid, &token, Some(xid)).map(|(_, x, y)| {
+                        Action::Click {
+                            x,
+                            y,
+                            button: u32::from(button),
+                            count,
+                        }
+                    })
                 };
-                return foreground_hyprland_action(
-                    &args,
-                    pid,
-                    xid,
-                    crate::wayland::hyprland_input::Action::Click {
-                        x,
-                        y,
-                        button: u32::from(button),
-                        count,
-                    },
-                )
-                .await;
-            }
-            if isolated_background {
-                if !modifiers.is_empty() {
-                    return isolated_hyprland_refusal(
-                        "modified element clicks are unavailable on native Wayland: \
-                         isolated input does not carry pointer modifier state",
-                    );
+                if route == Background {
+                    let click = move || click().map(agent_seat::Input::from);
+                    return seat_input::send(&call, pid, xid, route, click).await;
                 }
-                let Some(exact_xid) = window_id_resolved else {
-                    return isolated_hyprland_refusal(
-                        "an exact window_id or window-bound element token is required",
-                    );
-                };
-                let owner = named_session_cursor_key(&args);
-                let (_cancellation, dispatch) =
-                    match spawn_isolated_hyprland(&args, move |cancellation| {
-                        let (_, x, y) = resolve_element_local_coords(pid, &token, Some(exact_xid))?;
-                        crate::wayland::hyprland_input::execute(
-                            owner,
-                            pid,
-                            exact_xid,
-                            crate::wayland::hyprland_input::Action::Click {
-                                x,
-                                y,
-                                button: u32::from(button),
-                                count,
-                            },
-                            cancellation,
-                        )
-                    }) {
-                        Ok(dispatch) => dispatch,
-                        Err(refusal) => return refusal,
-                    };
-                return match dispatch.await {
-                    Ok(result) => isolated_hyprland_result(result),
-                    Err(error) => isolated_hyprland_task_error(error, false),
+                return match cua_driver_core::desktop_state::spawn_blocking(click).await {
+                    Ok(Ok(click)) => seat_input::send_action(&call, pid, xid, route, click).await,
+                    _ => seat_input::refusal(route, "could not resolve exact element coordinates"),
                 };
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
@@ -1558,19 +1542,23 @@ impl super::backend::Native {
             let result = spawn_blocking_bounded(
                 "element click",
                 foreground_budget(0),
-                move || -> anyhow::Result<Option<PointerRoute>> {
+                move |req| -> anyhow::Result<Option<PointerRoute>> {
                     if x11_click_would_be_dropped(pid, real_pointer, &modifiers) {
                         return Ok(None);
                     }
                     let (xid, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
                     let (x, y) = (lx as i32, ly as i32);
-                    x11_background_click(pid, || {
+                    x11_background_click(req, pid, || {
                         if modifiers.is_empty() {
-                            x11_pixel_click_no_focus_steal(&cursor_id, xid, x, y, button, count)
+                            x11_pixel_click_no_focus_steal(
+                                req, &cursor_id, xid, x, y, button, count,
+                            )
                         } else {
                             let refs: Vec<_> = modifiers.iter().map(String::as_str).collect();
-                            crate::input::send_click_with_modifiers(xid, x, y, count, button, &refs)
-                                .map(|()| PointerRoute::Synthetic)
+                            crate::input::send_click_with_modifiers(
+                                req, xid, x, y, count, button, &refs,
+                            )
+                            .map(|()| PointerRoute::Synthetic)
                         }
                     })
                     .map(Some)
@@ -1601,7 +1589,7 @@ impl super::backend::Native {
         // action of the control under a plain left click still lands: that
         // route tries it first and refuses only on a miss.
         let plain_left = button == 1 && count == 1 && modifiers.is_empty();
-        let chromium_atspi_only = match (!isolated_background)
+        let chromium_atspi_only = match (seat != Some(Background))
             .then(|| unavailable_chromium_background(pid, delivery))
             .flatten()
         {
@@ -1610,23 +1598,20 @@ impl super::backend::Native {
         };
 
         // Coordinate-based path.
-        if let Some(refusal) = require_point_args("click", &args) {
-            return refusal;
-        }
         let xid = match window_id {
             Some(v) => v,
             None => return ToolResult::error("Provide either element_token or window_id + x/y."),
         };
-        let desktop_frame = desktop_frame_requested(&args);
+        let desktop_frame = call.desktop_frame;
 
-        let (mut x, mut y) = point.expect("checked point");
-        if capture_id_arg.is_some() && desktop_frame {
+        let (mut x, mut y) = point.expect("a click has an element or a point");
+        if call.capture_id.is_some() && desktop_frame {
             return ToolResult::error(
                 "click.capture_id cannot be combined with desktop-frame coordinates; use coordinates from the published capture.",
             )
             .with_structured(json!({ "code": "invalid_arguments" }));
         }
-        let native_refusal = (!isolated_background)
+        let native_refusal = (seat != Some(Background))
             .then(|| unavailable_wayland_focused_input_background(delivery, true))
             .flatten();
         // The screenshot point the capture was bound to, before it is mapped.
@@ -1636,7 +1621,7 @@ impl super::backend::Native {
             if let Some(refusal) = native_refusal {
                 return refusal;
             }
-        } else if let Some(capture_id) = capture_id_arg.clone() {
+        } else if let Some(capture_id) = call.capture_id.as_deref() {
             if let Some(refusal) = native_refusal {
                 return refusal;
             }
@@ -1647,8 +1632,8 @@ impl super::backend::Native {
             let admitted = if chromium_atspi_only {
                 crate::capture_action_frame::preview_window_click(
                     &self.state.capture_service,
-                    &args,
-                    &capture_id,
+                    &call,
+                    capture_id,
                     pid,
                     xid,
                     x,
@@ -1657,8 +1642,8 @@ impl super::backend::Native {
             } else {
                 crate::capture_action_frame::admit_window_click(
                     &self.state.capture_service,
-                    &args,
-                    &capture_id,
+                    &call,
+                    capture_id,
                     pid,
                     xid,
                     x,
@@ -1671,7 +1656,7 @@ impl super::backend::Native {
             }
         } else {
             let scale = match coordinate_scale(native_refusal, || {
-                screenshot_scale(&self.state, &args, pid, Some(xid))
+                screenshot_scale(&self.state, &call, pid, Some(xid))
             }) {
                 Ok(scale) => scale,
                 Err(refusal) => return refusal,
@@ -1731,35 +1716,28 @@ impl super::backend::Native {
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
         let aimed = wayland_output_point.unwrap_or_else(|| (xi, yi).into());
         let (output_x, output_y) = aimed.point;
-        if hyprland_foreground(delivery) {
+        if let Some(route) = seat {
             if !modifiers.is_empty() {
-                return foreground_hyprland_refusal("modified clicks are unsupported");
-            }
-            if window_id_resolved.is_none() {
-                return foreground_hyprland_refusal("an exact window_id is required");
-            }
-            return foreground_hyprland_action(
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Click {
-                    x,
-                    y,
-                    button: u32::from(button),
-                    count,
-                },
-            )
-            .await;
-        }
-        if isolated_background {
-            if !modifiers.is_empty() {
-                return isolated_hyprland_refusal(
-                    "modified clicks are unsupported by isolated input",
+                return seat_input::refusal(
+                    route,
+                    match route {
+                        Foreground => "modified clicks are unsupported",
+                        Background => "modified clicks are unsupported by isolated input",
+                    },
                 );
             }
-            if button == 1 && count == 1 {
+            if route == Foreground && window_id_resolved.is_none() {
+                return seat_input::refusal(route, "an exact window_id is required");
+            }
+            if route == Background && button == 1 && count == 1 {
                 let semantic = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    crate::atspi::perform_action_at_screen_point(pid, xid, output_x, output_y)
+                    crate::atspi::perform_action_at_screen_point(
+                        crate::input::Request::default(),
+                        pid,
+                        xid,
+                        output_x,
+                        output_y,
+                    )
                 })
                 .await;
                 match &semantic {
@@ -1781,18 +1759,13 @@ impl super::backend::Native {
                     _ => {}
                 }
             }
-            return isolated_hyprland_action(
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Click {
-                    x,
-                    y,
-                    button: u32::from(button),
-                    count,
-                },
-            )
-            .await;
+            let click = Action::Click {
+                x,
+                y,
+                button: u32::from(button),
+                count,
+            };
+            return seat_input::send_action(&call, pid, xid, route, click).await;
         }
         let cursor_id_for_task = cursor_id.clone();
         let modifiers_for_task = modifiers.clone();
@@ -1804,7 +1777,7 @@ impl super::backend::Native {
         let result = spawn_blocking_bounded(
             "foreground click",
             fg_budget,
-            move || -> anyhow::Result<_> {
+            move |req| -> anyhow::Result<_> {
                 if crate::wayland::is_wayland() {
                     if !modifiers_for_task.is_empty() {
                         anyhow::bail!(
@@ -1821,7 +1794,7 @@ impl super::backend::Native {
                     // `get_window_state`. Miss → fall through to the injection paths.
                     if !delivery.is_foreground() && button == 1 && count == 1 {
                         match crate::atspi::perform_action_at_screen_point(
-                            pid, xid, output_x, output_y,
+                            req, pid, xid, output_x, output_y,
                         ) {
                             Ok(Some(_)) => return Ok(("wayland_atspi", None, None, None)),
                             // Sent and failed: neither another route nor a
@@ -1833,7 +1806,7 @@ impl super::backend::Native {
                         }
                     }
                     if crate::wayland::is_inject_mode() {
-                        crate::wayland::inject_click(pid, xid, x, y, count as u32, button)?;
+                        crate::wayland::inject_click(req, pid, x, y, count as u32, button)?;
                         return Ok(("wayland_cua_compositor", None, None, None));
                     }
                     if !delivery.is_foreground() {
@@ -1843,10 +1816,11 @@ impl super::backend::Native {
                     // (foreign-toplevel `activate`), then drive `count` virtual-pointer
                     // button events. Wayland injection routes to the compositor focus.
                     crate::interaction::with_target_foreground(
+                        req,
                         pid,
                         xid,
                         crate::interaction::session_policy().click,
-                        || crate::wayland::click_focused(aimed, count as u32, button),
+                        |req| crate::wayland::click_focused(req, aimed, count as u32, button),
                     )?;
                     return Ok(("wayland_activate", None, None, None));
                 }
@@ -1857,92 +1831,102 @@ impl super::backend::Native {
                 //   3. Fallback → synthetic XSendEvent.
                 // Foreground skips the AT-SPI shortcut and does a real activated pixel
                 // click (the agent's escalation when background didn't land).
-                let inject = |fg: bool| -> anyhow::Result<(&'static str, Option<PointerRoute>)> {
-                    let real_pointer =
-                        !fg && !chromium_atspi_only && crate::input::real_pointer_input_available();
-                    if !fg && plain_left {
-                        // The accessible action under the point may open a menu or
-                        // a dialog that takes the focus: guard and restore. With a
-                        // real pointer available, an entry / spin button / cell
-                        // under the point is left to the MPX click below (its
-                        // `doAction` would not focus it for a following type_text).
-                        // Chromium: an editable's action does not focus it for a
-                        // following type, so leave it to the refusal.
-                        let real_click_for_focus_roles = chromium_atspi_only || real_pointer;
-                        match crate::atspi::perform_action_at_point_in(
-                            pid,
-                            xid,
-                            xi,
-                            yi,
-                            real_click_for_focus_roles,
-                        ) {
-                            Ok(Some(hit)) => {
-                                return Ok(("x11_atspi", Some(PointerRoute::Atspi(hit))))
+                let inject =
+                    |req: crate::input::Request<'_>,
+                     fg: bool|
+                     -> anyhow::Result<(&'static str, Option<PointerRoute>)> {
+                        let real_pointer = !fg
+                            && !chromium_atspi_only
+                            && crate::input::real_pointer_input_available();
+                        if !fg && plain_left {
+                            // The accessible action under the point may open a menu or
+                            // a dialog that takes the focus: guard and restore. With a
+                            // real pointer available, an entry / spin button / cell
+                            // under the point is left to the MPX click below (its
+                            // `doAction` would not focus it for a following type_text).
+                            // Chromium: an editable's action does not focus it for a
+                            // following type, so leave it to the refusal.
+                            let real_click_for_focus_roles = chromium_atspi_only || real_pointer;
+                            match crate::atspi::perform_action_at_point_in(
+                                req,
+                                pid,
+                                xid,
+                                xi,
+                                yi,
+                                real_click_for_focus_roles,
+                            ) {
+                                Ok(Some(hit)) => {
+                                    return Ok(("x11_atspi", Some(PointerRoute::Atspi(hit))))
+                                }
+                                // A pointer fallback could click twice after a send.
+                                Err(error) if crate::atspi::input_may_have_landed(&error) => {
+                                    return Err(error)
+                                }
+                                _ => {}
                             }
-                            // A pointer fallback could click twice after a send.
-                            Err(error) if crate::atspi::input_may_have_landed(&error) => {
-                                return Err(error)
-                            }
-                            _ => {}
                         }
-                    }
-                    if chromium_atspi_only {
-                        return Ok(("background_unavailable_chromium", None));
-                    }
-                    if !fg && x11_click_would_be_dropped(pid, real_pointer, &modifiers_for_task) {
-                        // No accessible actuator covers the point and the only
-                        // route left is a synthetic XSendEvent that this toolkit
-                        // (GTK3/4 XInput2, LibreOffice VCL) discards. Say so
-                        // instead of reporting a click that changed nothing.
-                        return Ok(("background_unavailable_pointer", None));
-                    }
-                    if fg {
-                        // Foreground: the window is already activated. Deliver a REAL
-                        // XTest warp+button click. Synthetic XSendEvent button events
-                        // are dropped by GTK/Qt/Chromium/Firefox, and the MPX uinput
-                        // path needs /dev/uinput, which headless X servers
-                        // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
-                        // widget. XTest is accepted as real input and gives the
-                        // widget keyboard focus, so a following type lands.
-                        let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
-                        let modifier_refs: Vec<&str> =
+                        if chromium_atspi_only {
+                            return Ok(("background_unavailable_chromium", None));
+                        }
+                        if !fg && x11_click_would_be_dropped(pid, real_pointer, &modifiers_for_task)
+                        {
+                            // No accessible actuator covers the point and the only
+                            // route left is a synthetic XSendEvent that this toolkit
+                            // (GTK3/4 XInput2, LibreOffice VCL) discards. Say so
+                            // instead of reporting a click that changed nothing.
+                            return Ok(("background_unavailable_pointer", None));
+                        }
+                        if fg {
+                            // Foreground: the window is already activated. Deliver a REAL
+                            // XTest warp+button click. Synthetic XSendEvent button events
+                            // are dropped by GTK/Qt/Chromium/Firefox, and the MPX uinput
+                            // path needs /dev/uinput, which headless X servers
+                            // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
+                            // widget. XTest is accepted as real input and gives the
+                            // widget keyboard focus, so a following type lands.
+                            let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
+                            let modifier_refs: Vec<&str> =
+                                modifiers_for_task.iter().map(String::as_str).collect();
+                            crate::input::send_click_xtest_desktop_with_modifiers(
+                                req,
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                button,
+                                count,
+                                &modifier_refs,
+                            )?;
+                            return Ok(("x11_xtest_fg", None));
+                        }
+                        if modifiers_for_task.is_empty() {
+                            let route = x11_pixel_click_no_focus_steal(
+                                req,
+                                &cursor_id_for_task,
+                                xid,
+                                xi,
+                                yi,
+                                button,
+                                count,
+                            )?;
+                            return Ok((route.path(), Some(route)));
+                        }
+                        let modifiers: Vec<_> =
                             modifiers_for_task.iter().map(String::as_str).collect();
-                        crate::input::send_click_xtest_desktop_with_modifiers(
-                            sx.round() as i32,
-                            sy.round() as i32,
-                            button,
-                            count,
-                            &modifier_refs,
+                        crate::input::send_click_with_modifiers(
+                            req, xid, xi, yi, count, button, &modifiers,
                         )?;
-                        return Ok(("x11_xtest_fg", None));
-                    }
-                    if modifiers_for_task.is_empty() {
-                        let route = x11_pixel_click_no_focus_steal(
-                            &cursor_id_for_task,
-                            xid,
-                            xi,
-                            yi,
-                            button,
-                            count,
-                        )?;
-                        return Ok((route.path(), Some(route)));
-                    }
-                    let modifiers: Vec<_> = modifiers_for_task.iter().map(String::as_str).collect();
-                    crate::input::send_click_with_modifiers(
-                        xid, xi, yi, count, button, &modifiers,
-                    )?;
-                    Ok(("x11_pixel", None))
-                };
+                        Ok(("x11_pixel", None))
+                    };
                 if delivery.is_foreground() {
                     crate::interaction::with_x11_foreground(
+                        req,
                         xid,
                         crate::input::ForegroundOptions::pointer(),
                         crate::interaction::session_policy().click,
-                        || inject(true),
+                        |req| inject(req, true),
                     )
                     .map(|((path, route), report)| (path, Some(report), route, None))
                 } else {
-                    crate::input::focus_guard::guarded(Some(pid), || inject(false))
+                    crate::input::focus_guard::guarded(req, Some(pid), || inject(req, false))
                         .map(|((path, route), guard)| (path, None, route, guard))
                 }
             },
@@ -1959,12 +1943,12 @@ impl super::backend::Native {
                 Ok(Ok(("background_unavailable_chromium", _, _, _)))
             )
         {
-            if let Some(capture_id) = capture_id_arg.as_deref() {
+            if let Some(capture_id) = call.capture_id.as_deref() {
                 // Dispatched (or failed after dispatch): the capture is spent
                 // exactly as a plain admission would have spent it.
                 let _ = crate::capture_action_frame::admit_window_click(
                     &self.state.capture_service,
-                    &args,
+                    &call,
                     capture_id,
                     pid,
                     xid,

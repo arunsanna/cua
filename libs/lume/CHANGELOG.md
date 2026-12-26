@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.6](https://github.com/trycua/cua/compare/lume-v0.11.5...lume-v0.11.6) (2026-12-26)
+
+
+### Performance Improvements
+
+* **lume:** use cached disk mode with fsync for macOS VMs ([#10452](https://github.com/trycua/cua/issues/10452)) ([eb8de94](https://github.com/trycua/cua/commit/eb8de9441a522a40d59ced58448e189c8edcf9c0))
+
+## [0.11.5](https://github.com/trycua/cua/compare/lume-v0.11.4...lume-v0.11.5) (2026-12-24)
+
+
+### Bug Fixes
+
+* **lume:** drop polling telemetry, deduplicate HTTP events, and persist daily cap ([#10329](https://github.com/trycua/cua/issues/10329)) ([0d9879d](https://github.com/trycua/cua/commit/0d9879dacc92584c9ae876e05c0543d934eba1c5))
+
 ## [0.11.4](https://github.com/trycua/cua/compare/lume-v0.11.3...lume-v0.11.4) (2026-12-23)
 
 

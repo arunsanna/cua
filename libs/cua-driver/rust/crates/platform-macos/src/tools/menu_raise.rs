@@ -25,6 +25,7 @@ use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};
+use crate::key_focus_guard::menu_would_raise;
 
 /// `reason` of a refused popup (popup button, `<select>`).
 pub(super) const POPUP_MENU_WOULD_RAISE: &str = "popup_menu_would_raise_window";
@@ -115,20 +116,26 @@ pub(super) fn refusal(
 /// idle for [`user_activity::IDLE_THRESHOLD`], for at most
 /// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
 /// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
-/// caller returns this `user_busy` result.
+/// caller returns this `user_busy` result. `waited` is set, and `windows`
+/// cleared, when it blocked.
 fn defer_menu_button(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
+    windows: &mut crate::windows::OnScreenWindows,
+    waited: &mut bool,
 ) -> Option<ToolResult> {
-    if super::set_value::popup_menu_is_open(element)
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+    if super::popup::popup_menu_is_open(element)
+        || !menu_would_raise(pid, window_id, Some(&mut *windows))
     {
         return None;
     }
+    // Waiting for user idle can span seconds.
+    *waited = true;
+    windows.clear();
     let policy = user_activity::Policy::DEFAULT;
-    match user_activity::wait_until_idle(&policy, crate::focus_guard::user_activity) {
+    match user_activity::wait_until_idle(&policy, crate::hid_activity::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
         user_activity::Outcome::Busy { waited } => Some(user_activity::busy_result(
             &format!(
@@ -153,34 +160,30 @@ pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
 /// Refusal for a background right-click, show-menu, or press on `element`
 /// that would open a menu raising `window_id` over another app's window: the
 /// menu of a popup button, or the context menu of an element that advertises
-/// `AXShowMenu`. `context` is true for a right-click or show-menu.
+/// `AXShowMenu`. `context` is true for a right-click or show-menu. A menu button
+/// is deferred instead (see [`defer_menu_button`] for `windows` and `waited`).
 pub(super) fn background_menu_refusal(
-    pid: i32,
-    window_id: u32,
-    element_index: Option<usize>,
-    element: AXUIElementRef,
-    context: bool,
-) -> Option<ToolResult> {
-    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
-    background_menu_refusal_for_role(pid, window_id, element_index, element, &role, context)
-}
-
-pub(super) fn background_menu_refusal_for_role(
-    pid: i32,
-    window_id: u32,
+    (pid, window_id): (i32, u32),
     element_index: Option<usize>,
     element: AXUIElementRef,
     role: &str,
     context: bool,
+    windows: &mut crate::windows::OnScreenWindows,
+    waited: &mut bool,
 ) -> Option<ToolResult> {
     if role == "AXMenuButton" {
-        return defer_menu_button(pid, window_id, element_index, element);
+        return defer_menu_button(pid, window_id, element_index, element, windows, waited);
     }
     if role == "AXPopUpButton" {
-        if let Some(refusal) =
-            super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
-        {
-            return Some(refusal);
+        let refusal = super::popup::background_popup_open_refusal(
+            pid,
+            window_id,
+            element_index,
+            element,
+            windows,
+        );
+        if refusal.is_some() {
+            return refusal;
         }
     }
     // A web page's elements all advertise AXShowMenu, and a right-click there
@@ -190,7 +193,7 @@ pub(super) fn background_menu_refusal_for_role(
         || matches!(
             super::type_text::classify_target_web_area(
                 pid,
-                Some((element as usize, None)),
+                Some(element as usize),
                 Some(window_id),
             ),
             super::type_text::WebAreaClassification::WebContent
@@ -198,7 +201,7 @@ pub(super) fn background_menu_refusal_for_role(
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+        || !menu_would_raise(pid, window_id, Some(windows))
     {
         return None;
     }

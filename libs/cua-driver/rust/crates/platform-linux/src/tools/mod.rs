@@ -10,7 +10,7 @@
 use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "linux")]
-mod backend;
+pub(crate) mod backend;
 #[cfg(target_os = "linux")]
 mod bring_to_front;
 #[cfg(target_os = "linux")]
@@ -44,6 +44,8 @@ mod press_key;
 #[cfg(target_os = "linux")]
 mod scroll;
 #[cfg(target_os = "linux")]
+mod seat_input;
+#[cfg(target_os = "linux")]
 mod set_value;
 #[cfg(target_os = "linux")]
 mod set_window_frame;
@@ -72,12 +74,9 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         // publish the agent's cursor as presence without polling.
         cua_driver_core::desktop_state::desktop().install(|_| {
             if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
-                if let Err(error) = crate::input::focus_guard::events::start() {
-                    tracing::debug!(%error, "desktop events unavailable");
-                }
+                crate::input::focus_guard::events::start();
             }
         });
-        cua_driver_core::cursor_hook::declare_cursor_hook_emitter();
         return impl_::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled);
     }
 

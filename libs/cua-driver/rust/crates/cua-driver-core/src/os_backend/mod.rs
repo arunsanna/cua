@@ -10,22 +10,29 @@ mod cursor;
 pub use cursor::CursorCommand;
 mod input;
 pub use input::{
-    desktop_input_result, invalid_pointer_arguments, is_windowless_desktop_action, scale_points,
-    Click, Drag, FocusClick, Hover, Input, Key, Scroll,
+    desktop_input_result, invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover,
+    Input, Key, Scroll, Text,
 };
 mod observation;
 mod schema;
 mod window;
 
-pub use apps::{AppList, Applications, Launch, WindowFilter};
-pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead};
+pub use apps::{
+    launched_process_running, AppList, Applications, Launch, WindowFilter, LAUNCH_EXITED,
+    LAUNCH_WITHOUT_WINDOW,
+};
+pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead, WindowView};
 pub use window::{menu_refusal, ActivateWindow, FrameReadback, Menu, WindowList};
 
 use crate::{
     browser::platform::BrowserPlatform,
+    call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
+    delivery::DeliveryMode,
     expectation::{ToolObservationProvider, VerifyStateTool},
     protocol::ToolResult,
+    recording::{DispatchClick, EvidenceSource},
+    security_prompt::PromptInput,
     tool::{ProtectedResourceScopeError, Tool, ToolDef, ToolRegistry},
     tool_args::parse_typed_input,
 };
@@ -59,19 +66,18 @@ pub enum Operation {
 }
 
 /// A clone shares the native session, snapshot store and capture service.
-/// No native handles cross the platform boundary.
+/// No native handles cross the platform boundary. As an [`EvidenceSource`] it
+/// also shows the registry's recorder what each action did.
 #[async_trait]
-pub trait OsBackend: Clone + Send + Sync + 'static {
+pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     const PLATFORM: Platform;
-    type Snapshot: crate::snapshot_store::SnapshotPayload<Element: Send + Sync>;
-    fn snapshots(&self) -> &crate::snapshot_store::SnapshotStore<Self::Snapshot>;
+    type Snapshot: crate::observations::SnapshotPayload<Element: Send + Sync>;
+    fn snapshots(&self) -> &crate::observations::Observations<Self::Snapshot>;
 
-    fn target_pid(&self, args: &Value) -> Result<u32, ToolResult> {
-        use crate::tool_args::ArgsExt;
-        if Self::PLATFORM == Platform::Linux && args.get("pid").is_none() {
-            return Ok(0);
-        }
-        args.require_u32("pid")
+    /// Refuse a process that input may not reach, before anything about the
+    /// target is resolved.
+    fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), ToolResult> {
+        Ok(())
     }
 
     fn processes(&self) -> &dyn BrowserPlatform;
@@ -81,13 +87,16 @@ pub trait OsBackend: Clone + Send + Sync + 'static {
     fn windows(&self, filter: WindowFilter) -> Result<WindowList, ToolResult>;
     async fn activate(&self, target: ActivateWindow) -> ToolResult;
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String>;
-    fn default_menu_window(&self, _args: &mut Value) {}
+    /// The window a menu call means when it names only the app.
+    fn default_window(&self, _pid: u32) -> Option<u64> {
+        None
+    }
     async fn menu(&self, menu: Menu) -> ToolResult;
     const WALK_LIMITS: crate::walk_defaults::WalkLimits;
     fn capture(&self, session: Option<&str>, cap: Option<u32>) -> Result<DesktopImage, ToolResult>;
     fn publish_desktop(
         &self,
-        args: &Value,
+        call: &Call,
         png: Vec<u8>,
         encoded: (u32, u32),
         native: (u32, u32),
@@ -102,10 +111,11 @@ pub trait OsBackend: Clone + Send + Sync + 'static {
     async fn drag(&self, input: Drag) -> ToolResult;
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult;
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult;
-    async fn type_text(&self, input: Input<Self, String>) -> ToolResult;
+    async fn type_text(&self, input: Input<Self, Text>) -> ToolResult;
     async fn set_value(&self, input: Input<Self, String>) -> ToolResult;
 
-    fn independent_drag(&self, _args: &Value) -> bool {
+    /// Whether a background window drag can run beside other input.
+    fn independent_drag(&self) -> bool {
         false
     }
 }
@@ -132,54 +142,59 @@ impl<B: OsBackend> DesktopTool<B> {
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>>,
+        recorded: Option<Arc<DispatchClick>>,
     ) -> ToolResult {
-        self.dispatch(args, check)
+        self.dispatch(args, check, recorded)
             .await
             .unwrap_or_else(|response| response)
     }
 
     async fn dispatch(
         &self,
-        mut args: Value,
+        args: Value,
         check: impl Future<Output = Option<ToolResult>>,
+        recorded: Option<Arc<DispatchClick>>,
     ) -> Result<ToolResult, ToolResult> {
         use Operation::*;
         let os = &self.backend;
         Ok(match self.operation {
             Click => {
-                admit(input::Pointer::parse(os, args)?, check)
+                admit(input::Pointer::parse(os, &args)?, check)
                     .await?
-                    .deliver(os)
+                    .deliver(os, recorded)
                     .await
             }
             Drag => {
-                os.drag(admit(input::Drag::parse(os, args)?, check).await?)
+                os.drag(admit(input::Drag::parse(os, &args)?, check).await?)
                     .await
             }
             Scroll => {
-                os.scroll(admit(Input::scroll(os, args)?, check).await?)
+                os.scroll(admit(Input::scroll(os, &args)?, check).await?)
                     .await
             }
             PressKey => {
-                os.press_key(admit(Input::key(os, args)?, check).await?)
+                os.press_key(admit(Input::key(os, &args)?, check).await?)
                     .await
             }
             TypeText => {
-                os.type_text(admit(Input::text(os, args)?, check).await?)
+                os.type_text(admit(Input::text(os, &args)?, check).await?)
                     .await
             }
             SetValue => {
-                os.set_value(admit(Input::value(os, args)?, check).await?)
+                os.set_value(admit(Input::value(os, &args)?, check).await?)
                     .await
             }
             SetCursor => os.cursor(CursorCommand::set(args)?).await,
             CursorState => os.cursor(CursorCommand::get(&args)?).await,
             Desktop => observation::desktop(os, args).await?,
             Window => {
-                os.observe(WindowRead::parse(args, B::PLATFORM, B::WALK_LIMITS)?)
+                os.observe(WindowRead::parse(&args, B::PLATFORM, B::WALK_LIMITS)?)
                     .await
             }
-            Activate => os.activate(ActivateWindow::parse(args, B::PLATFORM)?).await,
+            Activate => {
+                os.activate(ActivateWindow::parse(&args, B::PLATFORM)?)
+                    .await
+            }
             ListApps => apps::list(os).await?,
             ListWindows => {
                 let filter = WindowFilter::parse(&args)?;
@@ -197,9 +212,8 @@ impl<B: OsBackend> DesktopTool<B> {
             }
             Kill => os.kill(apps::kill_target(os, &args).await?).await,
             Menu => {
-                os.default_menu_window(&mut args);
-                os.menu(admit(window::Menu::parse(args)?, check).await?)
-                    .await
+                let menu = window::Menu::parse(args, |pid| os.default_window(pid))?;
+                os.menu(admit(menu, check).await?).await
             }
             SetFrame => window::set_frame(os, parse_typed_input("set_window_frame", args)?).await?,
         })
@@ -214,7 +228,10 @@ impl<B: OsBackend> Tool for DesktopTool<B> {
     }
 
     fn has_independent_input_lane(&self, args: &Value) -> bool {
-        self.operation == Operation::Drag && self.backend.independent_drag(args)
+        self.operation == Operation::Drag
+            && args["scope"] != "desktop"
+            && DeliveryMode::from_args(args).is_background()
+            && self.backend.independent_drag()
     }
 
     async fn protected_resource_scope(
@@ -229,7 +246,12 @@ impl<B: OsBackend> Tool for DesktopTool<B> {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        self.invoke_checked(args, std::future::ready(None)).await
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
+        self.invoke_checked(args, std::future::ready(None), click)
+            .await
     }
 }
 
@@ -241,8 +263,9 @@ pub fn register<B: OsBackend>(
     guard: impl Fn(DesktopTool<B>) -> Box<dyn Tool>,
 ) {
     use Operation::*;
+    registry.recording.observe_with(Arc::new(backend.clone()));
     let os = backend.clone();
-    registry.retain_session_end_hook(crate::session::register_scoped_session_end_hook(
+    registry.retain_hook(crate::session::register_scoped_session_end_hook(
         move |id| {
             os.snapshots().retire_session_screenshots(id);
             crate::agent_cursor::forget_input_origin(id);
