@@ -17,15 +17,11 @@ mod bounded;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFRelease, CFTypeRef};
-
 use super::bindings::{
     ax_get_window_id, ax_get_window_id_checked, cap_messaging_timeout, copy_ax_windows_or_error,
-    copy_children_checked, copy_element_attr_checked, copy_string_attr,
-    kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXIsProcessTrusted,
-    AXUIElementCreateApplication, AXUIElementRef,
+    copy_children_checked, copy_element_attr_checked, copy_string_attr, is_absent_value_error,
+    AXError, AXIsProcessTrusted, Ax,
 };
-use super::snapshot::RetainedElement;
 use crate::windows::WindowInfo;
 
 /// AX messaging timeout of each read, in seconds, or the time left if shorter.
@@ -40,8 +36,6 @@ const MIN_SIBLING_EDGE_PT: f64 = 2.0;
 /// What one process's accessibility interface says about its windows.
 #[derive(Debug, Default)]
 pub(crate) struct AxWindowListing {
-    /// CGWindowIDs in `AXWindows`. `None` when that list could not be read.
-    pub(crate) listed: Option<HashSet<u32>>,
     /// CGWindowIDs a snapshot resolves.
     readable: HashSet<u32>,
     /// Every read was answered, so a window missing here has no `AXWindow`.
@@ -65,83 +59,56 @@ impl AxWindowListing {
     /// The listing of `pid`, read until each of `wanted` is found or every
     /// source has been asked. Unknown without Accessibility access.
     pub(crate) fn read(pid: i32, wanted: &[u32]) -> Self {
-        // SAFETY: `app` is checked for null and released below. Each source
-        // returns +1 elements, which `own` hands to a RetainedElement.
+        // SAFETY: `app` and each element read from it are owned for their reads.
         unsafe {
             if !AXIsProcessTrusted() {
                 return Self::default();
             }
-            let app = AXUIElementCreateApplication(pid);
-            if app.is_null() {
+            let Some(app) = Ax::app(pid) else {
                 return Self::default();
-            }
+            };
             let deadline = Instant::now() + READ_BUDGET;
             // Asked right before each read below. A copied element starts with
             // the process default timeout, so each one needs its own cap.
-            let within = |element: AXUIElementRef| {
-                cap_messaging_timeout(element, deadline, Some(AX_TIMEOUT_S))
-            };
-            let raw = |element: &RetainedElement| element.as_ptr() as AXUIElementRef;
-            let listing = collect(
+            let within =
+                |element: &Ax| cap_messaging_timeout(**element, deadline, Some(AX_TIMEOUT_S));
+            collect(
                 wanted,
-                || within(app).then(|| own_all(copy_ax_windows_or_error(app)))?,
+                || within(&app).then(|| answered_list(copy_ax_windows_or_error(*app)))?,
                 || {
                     bounded::exposed(
-                        || within(app),
-                        || own_all(copy_children_checked(app)),
-                        |attribute| {
-                            let window = copy_element_attr_checked(app, attribute)?;
-                            Ok(window.map(|window| own(window)))
-                        },
+                        || within(&app),
+                        || answered_list(copy_children_checked(*app)),
+                        |attribute| copy_element_attr_checked(*app, attribute),
                     )
                 },
                 |element| {
-                    let element = raw(element);
                     bounded::facts(
                         || within(element),
-                        || copy_string_attr(element, "AXRole"),
-                        || ax_get_window_id_checked(element),
+                        || copy_string_attr(**element, "AXRole"),
+                        || ax_get_window_id_checked(**element),
                     )
                 },
                 |window| {
                     bounded::sheet_ids(
                         window,
-                        |element| within(raw(element)),
-                        |element| own_all(copy_children_checked(raw(element))),
-                        |element| Some(copy_string_attr(raw(element), "AXRole")? == "AXSheet"),
-                        |element| ax_get_window_id(raw(element)),
+                        within,
+                        |element| answered_list(copy_children_checked(**element)),
+                        |element| Some(copy_string_attr(**element, "AXRole")? == "AXSheet"),
+                        |element| ax_get_window_id(**element),
                     )
                 },
-            );
-            CFRelease(app as CFTypeRef);
-            listing
+            )
         }
     }
 }
 
-/// Hands a +1 element to a [`RetainedElement`], which releases it on drop.
-///
-/// # Safety
-///
-/// `element` must be a live element the caller owns one reference to.
-unsafe fn own(element: AXUIElementRef) -> RetainedElement {
-    let owned = RetainedElement::retain(element as usize);
-    CFRelease(element as CFTypeRef);
-    owned
-}
-
 /// The elements of one list read. An app that has no such list answered "no
 /// windows"; any other error leaves the answer unknown.
-///
-/// # Safety
-///
-/// As for [`own`], for every element.
-unsafe fn own_all(read: Result<Vec<AXUIElementRef>, AXError>) -> Option<Vec<RetainedElement>> {
+fn answered_list(read: Result<Vec<Ax>, AXError>) -> Option<Vec<Ax>> {
     match read {
-        Ok(elements) => Some(elements.into_iter().map(|element| own(element)).collect()),
-        Err(error) if error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported => {
-            Some(Vec::new())
-        }
+        Ok(elements) => Some(elements),
+        Err(error) if is_absent_value_error(error) => Some(Vec::new()),
         Err(_) => None,
     }
 }
@@ -164,24 +131,17 @@ fn collect<E>(
         return AxWindowListing::default();
     };
     let mut listing = AxWindowListing {
-        listed: Some(HashSet::new()),
         complete: true,
         ..AxWindowListing::default()
     };
     let missing =
         |listing: &AxWindowListing| wanted.iter().any(|id| !listing.readable.contains(id));
     // Records one element and tells whether it is a window.
-    let admit = |listing: &mut AxWindowListing, element: &E, from_ax_windows: bool| {
+    let admit = |listing: &mut AxWindowListing, element: &E| {
         let Some((is_window, id)) = facts(element) else {
             listing.complete = false;
-            if from_ax_windows {
-                listing.listed = None;
-            }
             return false;
         };
-        if let (true, Some(id), Some(listed)) = (from_ax_windows, id, &mut listing.listed) {
-            listed.insert(id);
-        }
         if is_window {
             listing.readable.extend(id);
         }
@@ -189,7 +149,7 @@ fn collect<E>(
     };
     let mut windows = Vec::new();
     for element in listed {
-        if admit(&mut listing, &element, true) {
+        if admit(&mut listing, &element) {
             windows.push(element);
         }
     }
@@ -197,7 +157,7 @@ fn collect<E>(
         match exposed() {
             Some(exposed) => {
                 for element in exposed {
-                    if admit(&mut listing, &element, false) {
+                    if admit(&mut listing, &element) {
                         windows.push(element);
                     }
                 }
@@ -331,6 +291,7 @@ mod tests {
             current_space_id: Some(4),
             on_current_space: Some(true),
             space_ids: Some(vec![4]),
+            kind: Default::default(),
         }
     }
 
@@ -385,7 +346,6 @@ mod tests {
         for id in [1, 2, 3] {
             assert_eq!(listing.resolves(&window(id, 1)), Some(true), "window {id}");
         }
-        assert_eq!(listing.listed, Some(HashSet::from([1])));
     }
 
     /// `AXWindows` may hold an element of another role. The snapshot does not
@@ -398,14 +358,12 @@ mod tests {
             Some(Vec::new()),
         );
         assert_eq!(listing.resolves(&window(7, 1)), Some(false));
-        assert_eq!(listing.listed, Some(HashSet::from([7])));
     }
 
     #[test]
     fn an_unanswered_read_or_another_space_is_unknown() {
         let silent = listing(&[1], None, None);
         assert_eq!(silent.resolves(&window(1, 1)), None);
-        assert_eq!(silent.listed, None);
 
         let half = listing(&[1, 2], Some(vec![ax_window(1)]), None);
         assert_eq!(half.resolves(&window(1, 1)), Some(true));
@@ -419,7 +377,6 @@ mod tests {
             |_| None,
         );
         assert_eq!(stopped.resolves(&window(1, 1)), None);
-        assert_eq!(stopped.listed, None);
 
         let sheets_unread = collect(
             &[1, 2],

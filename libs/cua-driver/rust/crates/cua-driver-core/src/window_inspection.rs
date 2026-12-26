@@ -90,14 +90,14 @@ pub struct WebAreaObservation {
     /// Whether the root's children were inside the `max_depth` budget. When
     /// false, an empty subtree only means the walk did not look.
     pub children_within_depth: bool,
-    /// Whether `max_depth` cut off any node beneath the root.
-    pub depth_truncated_inside: bool,
+    /// Whether the walk left out any node beneath the root.
+    pub incomplete_inside: bool,
 }
 
 impl WebAreaObservation {
     /// True only when the walk fully covered the root and found nothing.
     fn provably_empty(self) -> bool {
-        self.rendered_descendants == 0 && self.children_within_depth && !self.depth_truncated_inside
+        self.rendered_descendants == 0 && self.children_within_depth && !self.incomplete_inside
     }
 }
 
@@ -128,7 +128,7 @@ mod tests {
         WebAreaObservation {
             rendered_descendants,
             children_within_depth: true,
-            depth_truncated_inside: false,
+            incomplete_inside: false,
         }
     }
 
@@ -173,7 +173,7 @@ mod tests {
             None
         );
         let cut_inside = WebAreaObservation {
-            depth_truncated_inside: true,
+            incomplete_inside: true,
             ..walked(0)
         };
         assert_eq!(

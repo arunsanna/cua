@@ -419,24 +419,201 @@
    "subcommands": []
   },
   {
-   "abstract": "Revoke one or all live authorization/session scopes.",
+   "abstract": "Manage live, in-memory runtime grants on a running daemon without restarting.",
    "arguments": [],
-   "discussion": "Revocation is deny-only and never accepts an approval token.",
+   "default_subcommand": "status",
+   "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.",
+   "examples": [
+    {
+     "command": "cua-driver grant",
+     "description": "Show active startup and live grants on the running daemon"
+    }
+   ],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output.",
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "name": "grant",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path.",
+     "is_optional": true,
+     "name": "socket",
+     "short_name": null,
+     "type": "String"
+    }
+   ],
+   "subcommands": [
+    {
+     "abstract": "Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.",
+     "arguments": [],
+     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+     "examples": [
+      {
+       "command": "cua-driver grant existing-profile --browser chrome --ttl 30m",
+       "description": "Interactively grant existing-profile attachment for Chrome for 30 minutes"
+      },
+      {
+       "command": "cua-driver grant existing-profile",
+       "description": "Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "existing-profile",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several.",
+       "is_optional": true,
+       "is_repeatable": true,
+       "name": "browser",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke.",
+       "is_optional": true,
+       "name": "ttl",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    },
+    {
+     "abstract": "Show active startup and live grants on the running daemon. The default subcommand.",
+     "arguments": [],
+     "discussion": "",
+     "examples": [
+      {
+       "command": "cua-driver grant status --json",
+       "description": "Show active startup and live grants as JSON"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "status",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    },
+    {
+     "abstract": "Immediately revoke an active grant (and close grant-backed browser connections).",
+     "arguments": [
+      {
+       "help": "Grant name to revoke (for example existing-profile).",
+       "is_optional": false,
+       "name": "grant",
+       "type": "String"
+      }
+     ],
+     "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
+     "examples": [
+      {
+       "command": "cua-driver grant revoke existing-profile",
+       "description": "Immediately revoke the active existing-profile grant"
+      },
+      {
+       "command": "cua-driver grant revoke existing-profile --browser chrome",
+       "description": "Revoke Chrome from a scoped existing-profile grant"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "revoke",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Revoke only this Chromium browser from a scoped grant. Repeat for several.",
+       "is_optional": true,
+       "is_repeatable": true,
+       "name": "browser",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Revoke one session, one active grant, or every live authorization scope.",
+   "arguments": [],
+   "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
    "examples": [
     {
      "command": "cua-driver revoke --session 3f9c2a",
      "description": "Stop and revoke one session"
     },
     {
+     "command": "cua-driver revoke --grant existing-profile",
+     "description": "Immediately revoke the active existing-profile grant"
+    },
+    {
      "command": "cua-driver revoke --all",
-     "description": "Stop and revoke every live session"
+     "description": "Stop and revoke every live session and active grant"
     }
    ],
    "flags": [
     {
      "default_value": false,
-     "help": "Stop and revoke every live session.",
+     "help": "Stop and revoke every live session and active grant.",
      "name": "all",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output.",
+     "name": "json",
      "short_name": null
     }
    ],
@@ -447,6 +624,23 @@
      "help": "Exact session id to stop and revoke.",
      "is_optional": true,
      "name": "session",
+     "short_name": null,
+     "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "Active grant name to revoke (for example existing-profile).",
+     "is_optional": true,
+     "name": "grant",
+     "short_name": null,
+     "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several.",
+     "is_optional": true,
+     "is_repeatable": true,
+     "name": "browser",
      "short_name": null,
      "type": "String"
     },
@@ -1028,7 +1222,7 @@
        "type": "String"
       }
      ],
-     "discussion": "New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.",
+     "discussion": "New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.",
      "examples": [
       {
        "command": "cua-driver config set image.format jpeg",
@@ -2404,7 +2598,7 @@
   },
   {
    "code": 64,
-   "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`)."
+   "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`)."
   }
  ],
  "name": "cua-driver"

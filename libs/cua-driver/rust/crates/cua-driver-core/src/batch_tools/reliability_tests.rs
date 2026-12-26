@@ -15,6 +15,18 @@ use crate::{
     tool::{Tool, ToolDef, ToolRegistry},
 };
 
+/// What a `get_window_state` read of the window printed.
+fn remember(registry: &ToolRegistry, snapshot: &str, pid: i32, window_id: u64, markdown: &str) {
+    let snapshot = crate::element_token::parse_snapshot_handle(snapshot).unwrap();
+    let view = crate::window_state_view::ViewKey {
+        query: None,
+        max_elements: 250,
+        max_depth: None,
+    };
+    let reads = registry.observations();
+    reads.remember_text(snapshot, (pid, window_id), &view, markdown);
+}
+
 // ── schema leniency ──────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -395,6 +407,28 @@ async fn a_dialog_holding_focus_is_read_after_the_failure() {
     );
 }
 
+/// The hint and next call a refusal sets for itself reach the step report.
+#[tokio::test]
+async fn a_failed_step_reports_the_refusals_own_hint_and_next_call() {
+    let harness = Harness::new();
+    let hint = "Uncover the target window, then retry.";
+    let next_call = json!({"tool": "list_windows", "arguments": {"pid": 1}});
+    let result = harness
+        .run(json!({"steps": [
+            {"tool": "click", "args": {"pid": 1, "window_id": 2, "x": 3, "y": 4,
+                "fail_message": "click refused: the window is covered",
+                "fail_structured": {
+                    "code": "background_occluded", "hint": hint, "next_call": next_call
+                }}}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let step = &result.structured_content.as_ref().unwrap()["steps"][0];
+    assert_eq!(step["code"], "background_occluded");
+    assert_eq!(step["hint"], hint);
+    assert_eq!(step["next_call"], next_call);
+}
+
 #[tokio::test]
 async fn a_window_never_captured_gets_a_screenshot_after_a_pixel_failure() {
     let harness = Harness::new();
@@ -406,6 +440,41 @@ async fn a_window_never_captured_gets_a_screenshot_after_a_pixel_failure() {
         .await;
     assert_eq!(result.is_error, Some(true));
     let observed = harness.last("get_window_state");
+    assert_eq!(observed["window_id"], 1320);
+    assert_eq!(observed["include_screenshot"], true);
+    assert_eq!(
+        observed["query"], "AXTextField",
+        "the caller's observe is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_capture_gets_a_screenshot_after_a_pixel_failure() {
+    let harness = Harness::new();
+    let message = "Latest screenshot capture timed out (px_capture_unavailable).";
+    let result = harness
+        .run(json!({"steps": [
+            {"tool": "click", "args": {
+                "pid": 19316,
+                "window_id": 1320,
+                "x": 1128,
+                "y": 612,
+                "fail_message": message,
+                "fail_structured": {
+                    "code": "screenshot_context_missing",
+                    "effect": "refused",
+                    "reason": "capture_failed",
+                    "capture_error_code": "px_capture_unavailable",
+                    "capture_timed_out": true,
+                    "pid": 19316,
+                    "window_id": 1320
+                }
+            }}
+        ], "observe": {"query": "AXTextField"}}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let observed = harness.last("get_window_state");
+    assert_eq!(observed["pid"], 19316);
     assert_eq!(observed["window_id"], 1320);
     assert_eq!(observed["include_screenshot"], true);
     assert_eq!(
@@ -463,7 +532,8 @@ async fn a_menu_bar_item_token_runs_as_invoke_menu() {
     let harness = Harness::new();
     // v037-full: a click on the LibreOffice menu item "To Next Sheet" by
     // token is refused as outside the window (menu-bar menus are the app's).
-    crate::window_state_view::remember_for_test(
+    remember(
+        &harness.registry,
         "s0000a0e1",
         80,
         90,
@@ -626,7 +696,8 @@ async fn a_stale_element_token_is_found_again_by_its_role_and_label() {
     ]);
     // The read the model took its token from (snapshot s0000002c, row 14),
     // remembered as get_window_state remembers every read.
-    crate::window_state_view::remember_for_test(
+    remember(
+        &registry,
         "s0000002c",
         42,
         7,
@@ -660,7 +731,8 @@ async fn a_found_again_target_refused_in_the_background_falls_back_on_its_fresh_
             state.refuse_background = true;
             state.foreground_fails = foreground_fails;
         }
-        crate::window_state_view::remember_for_test(
+        remember(
+            &registry,
             "s0000002e",
             42,
             7,
@@ -715,7 +787,8 @@ async fn a_found_again_target_refused_in_the_background_falls_back_on_its_fresh_
 #[tokio::test]
 async fn a_stale_token_is_not_retried_when_its_label_is_ambiguous_or_unknown() {
     let (registry, state) = rerender_registry(vec![("AXButton", "OK"), ("AXButton", "OK")]);
-    crate::window_state_view::remember_for_test(
+    remember(
+        &registry,
         "s0000002d",
         42,
         7,

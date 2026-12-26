@@ -25,23 +25,21 @@ pub(crate) fn is_outermost_web_root(in_web_content: bool, is_web_role: bool) -> 
 
 /// Measures one web-document root's subtree while the walk covers it.
 ///
-/// `start` clears the walk's sticky `depth_truncated` flag so `finish` can
-/// tell whether `max_depth` cut anything beneath this root; `finish` restores
-/// the flag for the rest of the walk.
+/// `start` sets the walk's sticky `complete` flag so `finish` can tell whether
+/// the walk left out anything beneath this root; `finish` restores the flag
+/// for the rest of the walk.
 pub(crate) struct WebAreaWatch {
     rows_before: usize,
-    outer_depth_truncated: bool,
+    outer_complete: bool,
 }
 
 impl WebAreaWatch {
     /// `rows` is the walk's row count after the root's own row, if any.
-    pub(crate) fn start(rows: usize, depth_truncated: &mut bool) -> Self {
-        let watch = Self {
+    pub(crate) fn start(rows: usize, complete: &mut bool) -> Self {
+        Self {
             rows_before: rows,
-            outer_depth_truncated: *depth_truncated,
-        };
-        *depth_truncated = false;
-        watch
+            outer_complete: std::mem::replace(complete, true),
+        }
     }
 
     /// `children_walk_depth` is the `max_depth` budget the root's children
@@ -49,16 +47,16 @@ impl WebAreaWatch {
     pub(crate) fn finish(
         self,
         rows: usize,
-        depth_truncated: &mut bool,
+        complete: &mut bool,
         children_walk_depth: usize,
         max_depth: usize,
     ) -> WebAreaObservation {
-        let inside = *depth_truncated;
-        *depth_truncated = self.outer_depth_truncated || inside;
+        let inside = *complete;
+        *complete = self.outer_complete && inside;
         WebAreaObservation {
             rendered_descendants: rows.saturating_sub(self.rows_before),
             children_within_depth: children_walk_depth <= max_depth,
-            depth_truncated_inside: inside,
+            incomplete_inside: !inside,
         }
     }
 }
@@ -85,6 +83,7 @@ pub(crate) fn empty_web_area_note(
 mod tests {
     use super::*;
     use crate::ax::tree::{AXNode, DEFAULT_MAX_DEPTH};
+    use cua_driver_core::accessibility::walk::Walk;
     use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
     use cua_driver_core::window_inspection::EMPTY_WEB_AREA_NOTE;
 
@@ -101,7 +100,7 @@ mod tests {
             help: None,
             actions: vec![],
             custom_actions: vec![],
-            element_ptr: 0,
+            element: None,
             depth,
             parent_element_index: None,
             frame: None,
@@ -130,19 +129,19 @@ mod tests {
             row("AXTextField", Some("Address and Search"), 2, false),
             row("AXWebArea", Some("Untitled"), 1, true),
         ];
-        let mut depth_truncated = false;
-        let watch = WebAreaWatch::start(nodes.len(), &mut depth_truncated);
+        let mut complete = true;
+        let watch = WebAreaWatch::start(nodes.len(), &mut complete);
         if web_area_walk_depth < max_depth {
             for _ in 0..page_rows {
                 nodes.push(row("AXStaticText", Some("Sign in"), 2, true));
             }
         } else if page_rows > 0 {
             // The children sit past max_depth: `walk_element` returns early.
-            depth_truncated = true;
+            complete = false;
         }
         let observation = watch.finish(
             nodes.len(),
-            &mut depth_truncated,
+            &mut complete,
             web_area_walk_depth + 1,
             max_depth,
         );
@@ -150,11 +149,11 @@ mod tests {
             tree_markdown: String::new(),
             nodes,
             truncated: false,
-            depth_truncated,
             walk: WalkBudget::nodes_only(250).outcome(),
             window_scope: Some(crate::ax::WindowScope::Matched),
             ax_enumeration: None,
             web_areas: vec![observation],
+            launch_wait_ms: 0,
         }
     }
 
@@ -205,26 +204,26 @@ mod tests {
     }
 
     #[test]
-    fn the_watch_scopes_depth_truncation_to_its_root() {
+    fn the_watch_scopes_completeness_to_its_root() {
         // A cut before the web area stays set and does not count inside it.
-        let mut depth_truncated = true;
-        let watch = WebAreaWatch::start(4, &mut depth_truncated);
-        assert!(!depth_truncated);
-        let seen = watch.finish(4, &mut depth_truncated, 2, DEFAULT_MAX_DEPTH);
-        assert!(depth_truncated);
-        assert!(!seen.depth_truncated_inside);
+        let mut complete = false;
+        let watch = WebAreaWatch::start(4, &mut complete);
+        assert!(complete);
+        let seen = watch.finish(4, &mut complete, 2, DEFAULT_MAX_DEPTH);
+        assert!(!complete);
+        assert!(!seen.incomplete_inside);
         assert_eq!(seen.rendered_descendants, 0);
 
         // A cut inside the web area is reported and kept for the walk.
-        let mut depth_truncated = false;
-        let watch = WebAreaWatch::start(4, &mut depth_truncated);
-        depth_truncated = true;
-        let seen = watch.finish(4, &mut depth_truncated, 2, DEFAULT_MAX_DEPTH);
-        assert!(depth_truncated);
-        assert!(seen.depth_truncated_inside);
+        let mut complete = true;
+        let watch = WebAreaWatch::start(4, &mut complete);
+        complete = false;
+        let seen = watch.finish(4, &mut complete, 2, DEFAULT_MAX_DEPTH);
+        assert!(!complete);
+        assert!(seen.incomplete_inside);
     }
 
-    /// An AX element for [`FakeWalk`]: `row` says whether `walk_element`
+    /// An AX element for [`fake_walk`]: `row` says whether `walk_element`
     /// would keep a row for it (an untitled, actionless `AXWebArea` keeps
     /// none).
     struct Fake {
@@ -242,62 +241,48 @@ mod tests {
     }
 
     /// The web-root bookkeeping of `walk_element` (`ax/tree.rs`) over a fake
-    /// tree: the depth check, the outermost-root decision, the root's own row,
-    /// then a [`WebAreaWatch`] around its children. The AX attribute reads it
-    /// skips need a live app.
-    struct FakeWalk {
-        nodes: Vec<AXNode>,
-        depth_truncated: bool,
-        web_areas: Vec<WebAreaObservation>,
-        max_depth: usize,
+    /// tree on the shared [`Walk`]: the depth check, the root's own row, then a
+    /// [`WebAreaWatch`] around the children of an outermost root. The AX
+    /// attribute reads it skips need a live app.
+    fn fake_walk(window: &Fake, max_depth: usize) -> TreeWalkResult {
+        let mut budget = WalkBudget::nodes_only(250);
+        let mut tree = Walk::new(&mut budget, max_depth);
+        let mut web_areas = Vec::new();
+        fake_element(window, 0, false, &mut tree, &mut web_areas);
+        TreeWalkResult {
+            tree_markdown: String::new(),
+            nodes: tree.nodes,
+            truncated: false,
+            walk: budget.outcome(),
+            window_scope: Some(crate::ax::WindowScope::Matched),
+            ax_enumeration: None,
+            web_areas,
+            launch_wait_ms: 0,
+        }
     }
 
-    impl FakeWalk {
-        fn run(window: &Fake, max_depth: usize) -> TreeWalkResult {
-            let mut walk = FakeWalk {
-                nodes: Vec::new(),
-                depth_truncated: false,
-                web_areas: Vec::new(),
-                max_depth,
-            };
-            walk.element(window, 0, false);
-            TreeWalkResult {
-                tree_markdown: String::new(),
-                nodes: walk.nodes,
-                truncated: false,
-                depth_truncated: walk.depth_truncated,
-                walk: WalkBudget::nodes_only(250).outcome(),
-                window_scope: Some(crate::ax::WindowScope::Matched),
-                ax_enumeration: None,
-                web_areas: walk.web_areas,
-            }
+    fn fake_element(
+        node: &Fake,
+        depth: usize,
+        in_web_content: bool,
+        tree: &mut Walk<'_, AXNode>,
+        web_areas: &mut Vec<WebAreaObservation>,
+    ) {
+        if !tree.enter(depth, depth) {
+            return;
         }
-
-        fn element(&mut self, node: &Fake, walk_depth: usize, in_web_content: bool) {
-            if walk_depth > self.max_depth {
-                self.depth_truncated = true;
-                return;
-            }
-            let web_root = is_outermost_web_root(in_web_content, node.role == "AXWebArea");
-            let in_web_content = in_web_content || web_root;
-            if node.row {
-                self.nodes
-                    .push(row(node.role, Some("row"), walk_depth, in_web_content));
-            }
-            let watch =
-                web_root.then(|| WebAreaWatch::start(self.nodes.len(), &mut self.depth_truncated));
-            for child in &node.children {
-                self.element(child, walk_depth + 1, in_web_content);
-            }
-            if let Some(watch) = watch {
-                let seen = watch.finish(
-                    self.nodes.len(),
-                    &mut self.depth_truncated,
-                    walk_depth + 1,
-                    self.max_depth,
-                );
-                self.web_areas.push(seen);
-            }
+        let web = in_web_content || node.role == "AXWebArea";
+        if node.row {
+            tree.push(row(node.role, Some("row"), depth, web), depth, None, None);
+        }
+        let watch = is_outermost_web_root(in_web_content, web)
+            .then(|| WebAreaWatch::start(tree.nodes.len(), &mut tree.complete));
+        for child in &node.children {
+            fake_element(child, depth + 1, web, tree, web_areas);
+        }
+        if let Some(watch) = watch {
+            let rows = tree.nodes.len();
+            web_areas.push(watch.finish(rows, &mut tree.complete, depth + 1, tree.max_depth));
         }
     }
 
@@ -316,7 +301,7 @@ mod tests {
         WebAreaObservation {
             rendered_descendants,
             children_within_depth: true,
-            depth_truncated_inside: false,
+            incomplete_inside: false,
         }
     }
 
@@ -337,7 +322,7 @@ mod tests {
                 )],
             )],
         ));
-        let tree = FakeWalk::run(&window, DEFAULT_MAX_DEPTH);
+        let tree = fake_walk(&window, DEFAULT_MAX_DEPTH);
         assert_eq!(tree.web_areas, vec![observed(2)]);
         assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
     }
@@ -345,7 +330,7 @@ mod tests {
     #[test]
     fn content_only_inside_an_iframe_still_counts_as_rendered() {
         let iframe = el("AXWebArea", false, vec![el("AXStaticText", true, vec![])]);
-        let tree = FakeWalk::run(
+        let tree = fake_walk(
             &safari(el("AXWebArea", false, vec![iframe])),
             DEFAULT_MAX_DEPTH,
         );
@@ -363,7 +348,7 @@ mod tests {
                 el("AXWebArea", false, vec![]),
             ],
         );
-        let tree = FakeWalk::run(&safari(page), DEFAULT_MAX_DEPTH);
+        let tree = fake_walk(&safari(page), DEFAULT_MAX_DEPTH);
         assert_eq!(tree.web_areas, vec![observed(1)]);
         assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
     }
@@ -373,7 +358,7 @@ mod tests {
         use cua_driver_contract::{ToolOutput, WindowStateOutput};
         use cua_driver_core::window_inspection::EMPTY_WEB_AREA_FIELD;
 
-        let tree = FakeWalk::run(&safari(el("AXWebArea", false, vec![])), DEFAULT_MAX_DEPTH);
+        let tree = fake_walk(&safari(el("AXWebArea", false, vec![])), DEFAULT_MAX_DEPTH);
         let roles: Vec<&str> = tree.nodes.iter().map(|n| n.role.as_str()).collect();
         assert_eq!(roles, ["AXWindow", "AXToolbar", "AXTextField"]);
         assert_eq!(tree.web_areas, vec![observed(0)]);

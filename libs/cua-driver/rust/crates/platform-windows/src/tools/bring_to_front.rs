@@ -35,13 +35,11 @@ impl super::backend::Native {
                 let was_minimized = unsafe { IsIconic(target) }.as_bool();
                 if was_minimized {
                     let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
-                    for _ in 0..20 {
-                        if !unsafe { IsIconic(target) }.as_bool() {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    if unsafe { IsIconic(target) }.as_bool() {
+                    let ms = std::time::Duration::from_millis;
+                    let restored = cua_driver_core::pacing::poll_until(ms(500), ms(25), || {
+                        (!unsafe { IsIconic(target) }.as_bool()).then_some(())
+                    });
+                    if restored.is_none() {
                         return Err(format!(
                             "restore request did not complete for minimized hwnd 0x{hwnd:x}"
                         ));
@@ -103,12 +101,15 @@ impl super::backend::Native {
                 } else if raised {
                     format!(
                         "bring_to_front: exact target hwnd 0x{hwnd:x} was raised in z-order, but \
-                         Windows kept foreground on hwnd 0x{now:x}; foreground activation failed."
+                         Windows kept foreground on hwnd 0x{now:x}; foreground activation failed. \
+                         Act by element_token in the background, or ask the user to bring it to \
+                         the front."
                     )
                 } else {
                     format!(
                         "bring_to_front could neither focus nor raise target 0x{hwnd:x} (current \
-                         foreground 0x{now:x})."
+                         foreground 0x{now:x}). Act by element_token in the background, or ask \
+                         the user to bring it to the front."
                     )
                 };
                 let structured = if focused {

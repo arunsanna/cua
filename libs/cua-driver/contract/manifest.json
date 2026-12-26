@@ -257,9 +257,6 @@
               "null"
             ]
           },
-          "fast_path": {
-            "type": "object"
-          },
           "hint": {
             "type": [
               "string",
@@ -712,9 +709,6 @@
               "array",
               "null"
             ]
-          },
-          "fast_path": {
-            "type": "object"
           },
           "hint": {
             "type": [
@@ -2184,9 +2178,6 @@
               "null"
             ]
           },
-          "fast_path": {
-            "type": "object"
-          },
           "hint": {
             "type": [
               "string",
@@ -3330,9 +3321,6 @@
               "null"
             ]
           },
-          "fast_path": {
-            "type": "object"
-          },
           "hint": {
             "type": [
               "string",
@@ -3628,9 +3616,6 @@
               "array",
               "null"
             ]
-          },
-          "fast_path": {
-            "type": "object"
           },
           "hint": {
             "type": [
@@ -4264,9 +4249,6 @@
               "null"
             ]
           },
-          "fast_path": {
-            "type": "object"
-          },
           "hint": {
             "type": [
               "string",
@@ -4889,9 +4871,6 @@
               "array",
               "null"
             ]
-          },
-          "fast_path": {
-            "type": "object"
           },
           "hint": {
             "type": [

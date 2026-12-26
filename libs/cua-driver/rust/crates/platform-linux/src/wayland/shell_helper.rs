@@ -31,11 +31,15 @@
 //! dedicated runtime; preview frames do not spawn subprocesses or poll for exit.
 
 use std::os::unix::fs::MetadataExt;
+mod adapter;
 mod transport;
+pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
-use crate::interaction::operation_deadline;
+use super::compositor_peer::{current_uid, parse_first_u32, parse_quoted_string};
+use crate::foreign_toplevel_pid::sole;
 use crate::x11::WindowInfo;
+use cua_driver_core::desktop_state::foreground::operation_deadline;
 
 const FOCUS_CONFIRM: Duration = Duration::from_millis(500);
 const CALL_CAP: Duration = Duration::from_millis(800);
@@ -73,16 +77,13 @@ pub fn available() -> bool {
 /// keeps a daemon started without `XDG_CURRENT_DESKTOP` from treating GNOME
 /// as a compositor with no Shell at all.
 pub fn gnome_shell_session() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
-    }) || SessionShellProbe {
-        deadline: operation_deadline(CALL_CAP),
-        recheck_after_version_timeout: false,
-    }
-    .name_owner(COMPOSITOR_DEST)
-    .is_some()
+    super::compositor_peer::declares_desktop("gnome")
+        || SessionShellProbe {
+            deadline: operation_deadline(CALL_CAP),
+            recheck_after_version_timeout: false,
+        }
+        .name_owner(COMPOSITOR_DEST)
+        .is_some()
 }
 
 /// Whether the helper plays pose tracks ([`POSE_CURSOR_API_VERSION`]).
@@ -288,29 +289,6 @@ impl ShellOwnerProbe for SessionShellProbe {
 /// reports no version rather than looking like no helper.
 fn version_call_deadline(now: Instant, deadline: Instant) -> Instant {
     now + deadline.saturating_duration_since(now) / 2
-}
-
-fn parse_quoted_string(raw: &str) -> Option<String> {
-    let start = raw.find('\'')? + 1;
-    let end = raw[start..].find('\'')? + start;
-    (end > start).then(|| raw[start..end].to_owned())
-}
-
-fn parse_first_u32(raw: &str) -> Option<u32> {
-    // `gdbus call` renders typed scalars as `(uint32 6079,)`. Searching the
-    // whole string would incorrectly return the `32` in the type annotation.
-    let payload = raw.split_once("uint32").map_or(raw, |(_, payload)| payload);
-    payload
-        .split(|character: char| !character.is_ascii_digit())
-        .find(|part| !part.is_empty())?
-        .parse()
-        .ok()
-}
-
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|meta| meta.uid())
-        .unwrap_or(u32::MAX)
 }
 
 fn is_trusted_gnome_shell(pid: u32) -> bool {
@@ -528,7 +506,7 @@ fn decode_capture(raw: &str) -> Option<Vec<u8>> {
 /// A zero `window_id` is a PID-only query and needs the PID to own exactly
 /// one window: another window's origin would place every element wrongly.
 ///
-/// `WindowRoute::OutputCrop` crops the Shell stage to this same frame
+/// `Backend::Wlr` crops the Shell stage to this same frame
 /// rectangle, and GTK's AT-SPI `CoordType::Window` coordinates are relative to
 /// that frame. Using Mutter's larger surface-buffer rectangle here shifts
 /// elements up and left by the client-side shadow extents whenever the window
@@ -550,14 +528,9 @@ fn parse_window_origin(raw: &str, pid: u32, window_id: u64) -> Option<(i32, i32)
 /// The one window matching `window_id`, or the only window when no ID is
 /// given. A duplicated ID is not authoritative.
 fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<WindowInfo> {
-    let mut matches = windows
-        .into_iter()
-        .filter(|window| window_id.is_none_or(|wanted| window.xid == wanted));
-    let window = matches.next()?;
-    matches.next().is_none().then_some(window)
+    let wanted = |window: &WindowInfo| window_id.is_none_or(|id| window.xid == id);
+    sole(windows.into_iter().filter(wanted))
 }
-
-static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// Fallible GNOME Shell window enumeration via the verified WinRects helper.
 ///
@@ -569,12 +542,12 @@ static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let deadline = operation_deadline(CALL_CAP);
     let Some(owner) = shell_owner(false, deadline) else {
-        if HELPER_RECOGNIZED.get().is_some() {
+        if super::compositor_peer::session().shell {
             anyhow::bail!("GNOME Shell helper became unavailable");
         }
         return Ok(None);
     };
-    let _ = HELPER_RECOGNIZED.set(());
+    super::compositor_peer::session().shell = true;
     let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
         .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects call failed"))?;
     let windows = parse_windows(&raw, filter_pid)
@@ -593,28 +566,6 @@ pub fn list_windows(filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
     list_windows_checked(filter_pid).ok().flatten()
 }
 
-/// Return one compositor-attested GNOME window only when the current helper
-/// API is hosted by the verified Shell owner.
-pub fn trusted_window_for_id(pid: u32, window_id: u64) -> Option<WindowInfo> {
-    shell_sequence_id(window_id)?;
-    exact_shell_window(
-        &trusted_shell_windows(Some(pid), operation_deadline(CALL_CAP))?,
-        pid,
-        window_id,
-    )
-    .map(|window| window.info.clone())
-}
-
-/// The one Shell window with this PID and stable sequence ID. A same-PID
-/// sibling never substitutes, and a duplicated ID is not authoritative.
-fn exact_shell_window(windows: &[ShellWindow], pid: u32, window_id: u64) -> Option<&ShellWindow> {
-    let mut matches = windows
-        .iter()
-        .filter(|window| window.info.pid == Some(pid) && window.info.xid == window_id);
-    let window = matches.next()?;
-    matches.next().is_none().then_some(window)
-}
-
 /// Shell stable sequences are u32. Wider values, such as the AT-SPI fallback
 /// handles (`pid << 16`), are never passed to `Activate`.
 fn shell_sequence_id(window_id: u64) -> Option<u32> {
@@ -623,10 +574,8 @@ fn shell_sequence_id(window_id: u64) -> Option<u32> {
 
 /// Fresh focus readback for one exact window ID.
 fn exact_window_focused(windows: &[ShellWindow], window_id: u32) -> bool {
-    let mut matches = windows
-        .iter()
-        .filter(|window| window.info.xid == u64::from(window_id));
-    matches.next().is_some_and(|window| window.focused) && matches.next().is_none()
+    let named = |window: &&ShellWindow| window.info.xid == u64::from(window_id);
+    sole(windows.iter().filter(named)).is_some_and(|window| window.focused)
 }
 
 /// Enumerate exact browser-window ids for one process through the verified
@@ -688,8 +637,10 @@ pub fn activate_window(window_id: u64) -> bool {
 }
 
 fn focus_confirmed(deadline: Instant, mut focused: impl FnMut(Instant) -> bool) -> bool {
-    crate::interaction::confirm(deadline, |deadline| Ok::<_, ()>(focused(deadline)))
-        .unwrap_or(false)
+    cua_driver_core::desktop_state::foreground::confirm(deadline, |deadline| {
+        Ok::<_, ()>(focused(deadline))
+    })
+    .unwrap_or(false)
 }
 
 /// Activate exact window `window_id` of `pid` through the verified Shell
@@ -700,13 +651,11 @@ pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyh
             .is_some_and(|output| output.trim_start().starts_with("(true,"))
     });
     let confirmed = accepted
-        && focus_confirmed(deadline, |deadline| {
-            let observed = match trusted_focus(deadline) {
-                Ok(focused) => crate::interaction::facts::Fact::Known(focused),
-                Err(error) => crate::interaction::facts::Fact::Unknown(error.to_string()),
-            };
-            crate::interaction::policy::focused(&(Some(pid), window_id), &observed)
-        });
+        && cua_driver_core::desktop_state::foreground::confirm_focus(
+            deadline,
+            (Some(pid), window_id),
+            trusted_focus,
+        );
     if !confirmed {
         anyhow::bail!("GNOME Shell did not confirm activation of exact window {window_id}");
     }
@@ -731,86 +680,61 @@ fn parse_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> 
 
 fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWindow>> {
     let windows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    let window = |window| shell_window(&window, filter_pid);
+    Some(windows.into_iter().filter_map(window).collect())
+}
 
-    Some(
-        windows
-            .into_iter()
-            .filter_map(|window| {
-                let pid = u32::try_from(window.get("pid")?.as_u64()?).ok()?;
-                if filter_pid.is_some_and(|wanted| wanted != pid) {
-                    return None;
-                }
-                let id = window.get("id")?.as_u64()?.max(1);
-                let x = i32::try_from(window.get("x")?.as_i64()?).ok()?;
-                let y = i32::try_from(window.get("y")?.as_i64()?).ok()?;
-                let width = u32::try_from(window.get("w")?.as_u64()?).ok()?;
-                let height = u32::try_from(window.get("h")?.as_u64()?).ok()?;
-                let visible = window
-                    .get("visible")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(width > 0 && height > 0);
-                let minimized = window
-                    .get("minimized")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let title = window
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let z_index = window
-                    .get("stacking")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok());
+/// One window of a `GetRects` reply. `None` for a window of another process
+/// than `filter_pid`, or one without a usable identity and frame.
+fn shell_window(window: &serde_json::Value, filter_pid: Option<u32>) -> Option<ShellWindow> {
+    let unsigned = |field: &str| window.get(field)?.as_u64();
+    let size = |field: &str| u32::try_from(unsigned(field)?).ok();
+    let position = |field: &str| i32::try_from(window.get(field)?.as_i64()?).ok();
+    let flag = |field: &str| window.get(field)?.as_bool();
 
-                Some(ShellWindow {
-                    info: WindowInfo {
-                        xid: id,
-                        pid: Some(pid),
-                        app_name: title.clone(),
-                        title,
-                        is_on_screen: visible && !minimized && width > 0 && height > 0,
-                        z_index,
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
-                    focused: window
-                        .get("focused")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                })
-            })
-            .collect(),
-    )
+    let pid = size("pid").filter(|&pid| filter_pid.is_none_or(|wanted| wanted == pid))?;
+    let (width, height) = (size("w")?, size("h")?);
+    let sized = width > 0 && height > 0;
+    let title = window.get("title").and_then(serde_json::Value::as_str);
+    let title = title.unwrap_or_default().to_owned();
+    Some(ShellWindow {
+        info: WindowInfo {
+            xid: unsigned("id")?.max(1),
+            pid: Some(pid),
+            app_name: title.clone(),
+            title,
+            is_on_screen: sized
+                && flag("visible").unwrap_or(true)
+                && !flag("minimized").unwrap_or(false),
+            z_index: unsigned("stacking").and_then(|value| usize::try_from(value).ok()),
+            x: position("x")?,
+            y: position("y")?,
+            width,
+            height,
+        },
+        focused: flag("focused").unwrap_or(false),
+    })
+}
+
+/// Send one cursor command. Best effort: a helper that is gone or refuses
+/// leaves only the drawn cursor behind.
+fn cursor(method: &str, args: &[String]) -> bool {
+    gdbus_call(method, args, operation_deadline(CALL_CAP)).is_some()
 }
 
 /// Glide the agent cursor to screen `(x, y)`.
 pub fn move_cursor(x: i32, y: i32) {
-    let _ = gdbus_call(
-        "MoveCursor",
-        &[x.to_string(), y.to_string()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("MoveCursor", &[x.to_string(), y.to_string()]);
 }
 
 /// Snap + pulse the agent cursor at screen `(x, y)` (a click indicator).
 pub fn click_pulse(x: i32, y: i32) {
-    let _ = gdbus_call(
-        "ClickPulse",
-        &[x.to_string(), y.to_string()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("ClickPulse", &[x.to_string(), y.to_string()]);
 }
 
 /// Set the stable session-specific fill color for the compositor cursor.
 pub fn set_cursor_color(fill_color: &str) {
-    let _ = gdbus_call(
-        "SetCursorColor",
-        &[fill_color.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetCursorColor", &[fill_color.to_owned()]);
 }
 
 /// Update the compositor-owned cursor's semantic action state.
@@ -818,50 +742,33 @@ pub fn set_cursor_color(fill_color: &str) {
 /// Callers gate this method on helper v8 so an older helper cannot silently
 /// render the retired cursor artwork.
 pub fn set_cursor_state(action: &str, delivery: &str, target: &str, active: bool) {
-    let _ = gdbus_call(
+    let active = active.to_string();
+    cursor(
         "SetCursorState",
-        &[
-            action.to_owned(),
-            delivery.to_owned(),
-            target.to_owned(),
-            active.to_string(),
-        ],
-        operation_deadline(CALL_CAP),
+        &[action, delivery, target, &active].map(str::to_owned),
     );
 }
 
 /// Set the resting float and halo the compositor cursor paints
 /// ([`cursor_overlay::pose_stream::PoseLook::to_json`]). Helper API 11.
 pub fn set_cursor_look(look_json: &str) {
-    let _ = gdbus_call(
-        "SetCursorLook",
-        &[look_json.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetCursorLook", &[look_json.to_owned()]);
 }
 
 /// Play a planned move on the compositor cursor
 /// ([`cursor_overlay::pose_stream::PoseTrack::to_json`]). Helper API 11.
 pub fn play_cursor_path(track_json: &str) {
-    let _ = gdbus_call(
-        "PlayCursorPath",
-        &[track_json.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("PlayCursorPath", &[track_json.to_owned()]);
 }
 
 /// Set the renderer-visible public session label for the compositor cursor.
 pub fn set_session_label(label: &str) {
-    let _ = gdbus_call(
-        "SetSessionLabel",
-        &[label.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetSessionLabel", &[label.to_owned()]);
 }
 
 /// Hide the agent cursor. Returns whether the verified helper accepted the call.
 pub fn hide_cursor() -> bool {
-    gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP)).is_some()
+    cursor("HideCursor", &[])
 }
 
 #[cfg(test)]
@@ -1248,8 +1155,6 @@ mod tests {
     fn duplicate_window_identity_is_not_authoritative() {
         let raw = r#"[{"id":438,"pid":6079,"x":0,"y":0,"w":10,"h":10},{"id":438,"pid":6079,"x":600,"y":0,"w":10,"h":10}]"#;
         assert_eq!(parse_window_origin(raw, 6079, 438), None);
-        let windows = parse_shell_windows(raw, None).unwrap();
-        assert!(exact_shell_window(&windows, 6079, 438).is_none());
     }
 
     fn shell_window(id: u64, pid: u32, x: i32, focused: bool) -> ShellWindow {
@@ -1280,19 +1185,8 @@ mod tests {
         let mut reversed = siblings.clone();
         reversed.reverse();
         for windows in [&siblings[..], &reversed[..]] {
-            assert_eq!(exact_shell_window(windows, 6079, 438).unwrap().info.x, 600);
-            assert_eq!(exact_shell_window(windows, 6079, 363).unwrap().info.x, 0);
             assert_eq!(focused_window(windows).unwrap(), Some((Some(6080), 47)));
-            for (pid, id) in [(6079, 999), (6080, 438), (6079, 6079 << 16), (6079, 0)] {
-                assert!(exact_shell_window(windows, pid, id).is_none());
-            }
         }
-        let duplicate = [
-            shell_window(438, 6079, 0, false),
-            shell_window(438, 6079, 600, false),
-            shell_window(47, 6080, 1200, true),
-        ];
-        assert!(exact_shell_window(&duplicate, 6079, 438).is_none());
         let nothing_focused = [shell_window(438, 6079, 600, false)];
         assert_eq!(focused_window(&nothing_focused).unwrap(), None);
         // A focused ID listed twice cannot name the prior focus to restore.

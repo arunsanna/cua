@@ -29,8 +29,8 @@ use serde_json::{json, Value};
 
 use crate::capture_runtime::CaptureService;
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
+use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
 use crate::protocol::ToolResult;
-use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
 
 /// The optional per-call action argument naming the pixel dimensions of the
 /// rescaled screenshot that supplied the action's coordinates.
@@ -303,8 +303,8 @@ fn record_window_state(
         return;
     }
     // Keep the prior screenshot frame across reads that omitted a screenshot
-    // (explicit `include_screenshot: false` or fast-path `since` re-reads) only
-    // while the window size did not change (if the backend's SnapshotStore
+    // (explicit `include_screenshot: false` or a cheap `since` re-read) only
+    // while the window size did not change (if the backend's Observations
     // dropped it, the backend itself refuses with screenshot_context_missing).
     if let Some(now) = window_size {
         if let Some(previous) = entry.windows.get(&(pid, window_id)) {
@@ -369,9 +369,7 @@ pub fn map_args(
     if let Some(object) = args.as_object_mut() {
         object.remove(COORDINATE_SPACE_ARG);
     }
-    if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true))
-        || args.get("_native_coordinates") == Some(&Value::Bool(true))
-    {
+    if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true)) {
         return Ok(());
     }
     let pairs = coordinate_pairs(tool);
@@ -461,7 +459,7 @@ fn resolve_target_dimensions(
         let Ok(id) = capture_service.parse_capture_id(raw_id) else {
             return Ok(None);
         };
-        let Ok(binding) = capture_service.binding_from_args(args) else {
+        let Ok(binding) = capture_service.session_binding(session_key(args)) else {
             return Ok(None);
         };
         let Ok(capture) = capture_service.read_for_perception(id, &binding) else {
@@ -1089,9 +1087,7 @@ mod tests {
     fn capture_id_uses_exact_encoded_dimensions_and_preserves_edge_bounds() {
         let sid = "cs-test-capture";
         let captures = CaptureService::default();
-        let binding = captures
-            .binding_from_args(&json!({"_session_id": sid}))
-            .unwrap();
+        let binding = captures.session_binding(Some(sid)).unwrap();
         let capture_id = captures
             .publish(CapturePublication {
                 png_bytes: png(10, 6),

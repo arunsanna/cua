@@ -260,6 +260,35 @@ def test_macos_local_launchagent_invokes_bundle_executable() -> None:
     assert plist["ProgramArguments"] == ["$BIN_TARGET", "serve"]
 
 
+def test_sign_local_bundle_signs_launch_helper_before_outer_app(tmp_path: Path) -> None:
+    app = tmp_path / "CuaDriverLocal.app"
+    helper = app / "Contents/Helpers/cua-launch-helper"
+    driver = app / "Contents/MacOS/cua-driver-local"
+    theme = app / "Contents/MacOS/cua-cursor-theme"
+    for path in (helper, driver, theme):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"bin")
+        path.chmod(0o755)
+    log = tmp_path / "codesign.log"
+    result = run_signing_policy(
+        rf"""
+        codesign_bounded() {{
+            printf '%s\n' "$*" >> '{log}'
+        }}
+        sign_local_bundle ABCDEF '{app}'
+        """
+    )
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text().splitlines()
+    assert len(calls) == 3
+    assert calls[0] == (
+        f"20 --force --options runtime,library --identifier com.trycua.driver.launch-helper "
+        f"--sign ABCDEF {helper}"
+    )
+    assert calls[1] == f"20 --force --sign ABCDEF {theme}"
+    assert calls[2] == f"20 --force --sign ABCDEF {app}"
+
+
 def test_windows_local_installer_uses_separate_paths_and_autostart() -> None:
     script = (SCRIPTS_DIR / "install-local.ps1").read_text()
 

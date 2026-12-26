@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
+use cua_driver_core::os_backend::{WindowFilter, WindowList};
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
-use std::collections::HashMap;
 
 use crate::ax::window_listing::{listings_by_pid, AxWindowListing};
-
-type WindowKinds = HashMap<u32, &'static str>;
-
-use cua_driver_core::os_backend::{WindowFilter, WindowList};
 
 pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
     let pid_filter = filter.pid.map(|v| v as i32);
@@ -40,45 +35,46 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
             cua_driver_core::tool_args::app_filter_matches(&filter, &names, bundle_id.as_deref())
         });
     }
-    let listings = listings_by_pid(&windows, AxWindowListing::read);
-    // Without Space membership a helper cannot be told from an off-Space
-    // window (see `retain_ax_reachable`).
-    if current_space_id.is_some() {
-        crate::windows::retain_ax_reachable_with(&mut windows, |pid| {
-            listings.get(&pid)?.listed.clone()
-        });
-    }
+    crate::window_kind::classify(
+        &mut windows,
+        current_space_id.is_some(),
+        enumeration.all_descriptions.as_deref(),
+    );
     crate::windows::normalize_z_indices(&mut windows);
 
-    let mut kinds = WindowKinds::new();
-    for id in crate::events::passive_popup_ids(&windows) {
-        kinds.insert(id, WINDOW_KIND_PASSIVE_POPUP);
+    if should_warm_shareable_content(&windows) {
+        crate::capture::warm_shareable_content_async();
     }
-    for id in crate::windows::window_sharing_indicator_ids() {
-        kinds.insert(id, WINDOW_KIND_SHARING_INDICATOR);
-    }
+    // Asked after `classify`, which adds attached sheets and drops helpers.
     // A locked screen empties every app's `AXWindows`, which says nothing
     // about what can be read once it is unlocked.
-    let locked = crate::session::screen_locked();
-    let windows_json: Vec<Value> = windows
-        .iter()
-        .map(|w| {
-            let resolvable = (!locked)
-                .then(|| listings.get(&w.pid)?.resolves(w))
-                .flatten();
-            listed_window_record_json(w, &kinds, resolvable)
-        })
-        .collect();
+    let listings = if crate::session::screen_locked() {
+        Default::default()
+    } else {
+        listings_by_pid(&windows, AxWindowListing::read)
+    };
 
     Ok(WindowList {
-        records: windows_json,
+        records: windows
+            .iter()
+            .map(|w| {
+                let resolvable = listings.get(&w.pid).and_then(|read| read.resolves(w));
+                listed_window_record_json(w, resolvable)
+            })
+            .collect(),
         current_space_id,
         notes: Vec::new(),
     })
 }
 
+fn should_warm_shareable_content(windows: &[crate::windows::WindowInfo]) -> bool {
+    windows
+        .iter()
+        .any(|window| window.is_on_screen && window.layer >= 0)
+}
+
 pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "window_id": w.window_id,
         "pid": w.pid,
         "app_name": w.app_name,
@@ -95,22 +91,18 @@ pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
         "current_space_id": w.current_space_id,
         "on_current_space": w.on_current_space,
         "space_ids": w.space_ids,
-    })
+    });
+    if let Some(tag) = w.kind.tag() {
+        record["kind"] = tag.into();
+    }
+    record
 }
 
-/// [`window_record_json`] plus `kind` for auxiliary surfaces and
-/// `ax_resolvable` when it is known.
-fn listed_window_record_json(
-    w: &crate::windows::WindowInfo,
-    kinds: &WindowKinds,
-    ax_resolvable: Option<bool>,
-) -> Value {
+/// [`window_record_json`] plus `ax_resolvable` when it is known.
+fn listed_window_record_json(w: &crate::windows::WindowInfo, ax_resolvable: Option<bool>) -> Value {
     let mut record = window_record_json(w);
     if let Some(resolvable) = ax_resolvable {
         record["ax_resolvable"] = resolvable.into();
-    }
-    if let Some(&kind) = kinds.get(&w.window_id) {
-        record["kind"] = kind.into();
     }
     record
 }
@@ -118,6 +110,7 @@ fn listed_window_record_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_contract::WindowKind;
 
     #[test]
     fn filtered_windows_receive_contiguous_zero_based_z_indices() {
@@ -158,6 +151,7 @@ mod tests {
             current_space_id: Some(1),
             on_current_space: Some(true),
             space_ids: Some(vec![1]),
+            kind: WindowKind::Normal,
         }
     }
 
@@ -175,26 +169,23 @@ mod tests {
 
     #[test]
     fn text_lists_one_row_per_window_with_ids_and_screen_state() {
-        let format_window_list = |windows: &[crate::windows::WindowInfo], kinds: &WindowKinds| {
-            WindowList {
-                records: windows
-                    .iter()
-                    .map(|w| {
-                        listed_window_record_json(w, kinds, (w.window_id == 10701).then_some(false))
-                    })
-                    .collect(),
-                ..Default::default()
-            }
-            .summary(cua_driver_contract::Platform::Macos)
+        let indicator = crate::windows::WindowInfo {
+            kind: WindowKind::SharingIndicator,
+            ..window(10871, 65305, "Calculator", "Window", true)
         };
-        let text = format_window_list(
-            &[
-                window(10700, 65305, "Calculator", "Calculator", true),
-                window(10701, 65305, "Calculator", "", false),
-                window(10871, 65305, "Calculator", "Window", true),
-            ],
-            &WindowKinds::from([(10871, WINDOW_KIND_SHARING_INDICATOR)]),
-        );
+        let windows = [
+            window(10700, 65305, "Calculator", "Calculator", true),
+            window(10701, 65305, "Calculator", "", false),
+            indicator,
+        ];
+        let text = WindowList {
+            records: windows
+                .iter()
+                .map(|w| listed_window_record_json(w, (w.window_id == 10701).then_some(false)))
+                .collect(),
+            ..Default::default()
+        }
+        .summary(cua_driver_contract::Platform::Macos);
         assert_eq!(
             text,
             "Found 3 window(s).\n\
@@ -208,24 +199,17 @@ mod tests {
     /// skip it; ordinary rows carry no kind.
     #[test]
     fn only_auxiliary_windows_carry_a_kind() {
-        let kinds = WindowKinds::from([
-            (10871, WINDOW_KIND_SHARING_INDICATOR),
-            (10872, WINDOW_KIND_PASSIVE_POPUP),
-        ]);
-        let indicator = window(10871, 758, "TextEdit", "Window", true);
-        let document = window(10870, 758, "TextEdit", "Untitled", true);
-        let popup = window(10872, 758, "Helium", "", true);
-        let tagged = listed_window_record_json(&indicator, &kinds, None);
-        let plain = listed_window_record_json(&document, &kinds, None);
-        assert_eq!(
-            listed_window_record_json(&popup, &kinds, None)["kind"],
-            "passive_popup"
-        );
-        assert_eq!(
-            tagged["kind"],
-            serde_json::json!("window_sharing_indicator")
-        );
-        assert_eq!(plain.get("kind"), None);
+        let tagged = |kind| {
+            window_record_json(&crate::windows::WindowInfo {
+                kind,
+                ..window(10871, 758, "TextEdit", "Window", true)
+            })
+        };
+        for kind in [WindowKind::Normal, WindowKind::ModalOrSheet] {
+            assert_eq!(tagged(kind).get("kind"), None);
+        }
+        assert_eq!(tagged(WindowKind::TransientPopup)["kind"], "passive_popup");
+        let tagged = tagged(WindowKind::SharingIndicator);
         let record: cua_driver_contract::WindowInfo =
             serde_json::from_value(tagged).expect("record matches the contract");
         assert_eq!(record.kind.as_deref(), Some("window_sharing_indicator"));
@@ -235,16 +219,34 @@ mod tests {
     /// window, and says nothing when that is unknown.
     #[test]
     fn rows_carry_ax_resolvable_only_when_it_is_known() {
-        let kinds = WindowKinds::new();
         let tab = window(13959, 76619, "Terminal", "shell", false);
         for known in [true, false] {
-            let row = listed_window_record_json(&tab, &kinds, Some(known));
+            let row = listed_window_record_json(&tab, Some(known));
             assert_eq!(row["ax_resolvable"], known);
             let record: cua_driver_contract::WindowInfo =
                 serde_json::from_value(row).expect("record matches the contract");
             assert_eq!(record.ax_resolvable, Some(known));
         }
-        let unknown = listed_window_record_json(&tab, &kinds, None);
+        let unknown = listed_window_record_json(&tab, None);
         assert_eq!(unknown.get("ax_resolvable"), None);
+    }
+
+    #[test]
+    fn shareable_content_warmup_runs_only_for_visible_non_desktop_windows() {
+        assert!(!should_warm_shareable_content(&[]));
+        assert!(!should_warm_shareable_content(&[window(
+            1, 100, "A", "hidden", false
+        )]));
+        let desktop = crate::windows::WindowInfo {
+            layer: -1,
+            ..window(2, 100, "A", "desktop", true)
+        };
+        assert!(!should_warm_shareable_content(std::slice::from_ref(
+            &desktop
+        )));
+        assert!(should_warm_shareable_content(&[
+            desktop,
+            window(3, 100, "A", "visible", true),
+        ]));
     }
 }

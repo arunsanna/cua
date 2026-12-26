@@ -82,14 +82,6 @@ impl LaunchWait {
     /// Decide the next step after an unresolved attempt that started at
     /// `attempt_started` and ended at `now`. `still_launching` is only
     /// consulted when the budget allows a wait.
-    ///
-    /// When the application has already finished launching (and no launch
-    /// deadline was armed), a single attempt that waited out macOS's AX
-    /// messaging timeout (`attempt >= UNRESPONSIVE_AFTER`) gets one bounded
-    /// grace retry before `Proceed` classifies it as `app_unresponsive`,
-    /// provided another attempt of the same length stays within the outer walk
-    /// backstop (`limit * 2 + UNRESPONSIVE_RETRY_GRACE_BUDGET`). Fast failures
-    /// (`attempt < UNRESPONSIVE_AFTER`) still proceed at once.
     pub fn step(
         &mut self,
         attempt_started: Instant,
@@ -99,24 +91,11 @@ impl LaunchWait {
         let Some(limit) = self.limit else {
             return LaunchStep::Proceed;
         };
-        let attempt = now.saturating_duration_since(attempt_started);
         if !still_launching() {
-            if self.deadline.is_none() && attempt >= super::responsiveness::UNRESPONSIVE_AFTER {
-                let first_started = *self.unresponsive_started.get_or_insert(attempt_started);
-                let elapsed = now.saturating_duration_since(first_started);
-                let max_total_wait = limit
-                    .saturating_mul(2)
-                    .saturating_add(UNRESPONSIVE_RETRY_GRACE_BUDGET);
-                if let Some(pause) =
-                    self.unresponsive_retry
-                        .next_pause_within(elapsed, attempt, max_total_wait)
-                {
-                    return LaunchStep::Retry(pause);
-                }
-            }
             return LaunchStep::Proceed;
         }
         let deadline = *self.deadline.get_or_insert(attempt_started + limit);
+        let attempt = now.saturating_duration_since(attempt_started);
         match deadline
             .checked_duration_since(now)
             .and_then(|remaining| remaining.checked_sub(attempt))
@@ -124,6 +103,33 @@ impl LaunchWait {
             Some(slack) if !slack.is_zero() => LaunchStep::Retry(slack.min(LAUNCH_POLL)),
             _ => LaunchStep::TimedOut,
         }
+    }
+
+    /// The pause before retrying an app that finished launching but stopped
+    /// answering during the attempt from `attempt_started` to `now`, or `None`
+    /// to report it as `app_unresponsive`.
+    ///
+    /// A browser or heavy app can block its main thread for a moment, so it
+    /// gets one retry, provided that no launch wait spent the budget and that
+    /// another attempt of the same length stays within the outer walk backstop
+    /// (`limit * 2 + UNRESPONSIVE_RETRY_GRACE_BUDGET`).
+    pub fn unresponsive_pause(
+        &mut self,
+        attempt_started: Instant,
+        now: Instant,
+    ) -> Option<Duration> {
+        let limit = self.limit?;
+        if self.deadline.is_some() {
+            return None;
+        }
+        let first_started = *self.unresponsive_started.get_or_insert(attempt_started);
+        self.unresponsive_retry.next_pause_within(
+            now.saturating_duration_since(first_started),
+            now.saturating_duration_since(attempt_started),
+            limit
+                .saturating_mul(2)
+                .saturating_add(UNRESPONSIVE_RETRY_GRACE_BUDGET),
+        )
     }
 }
 
@@ -220,22 +226,24 @@ mod tests {
         assert!(!is_still_launching(0));
     }
 
+    const PAUSE: Duration = cua_driver_core::walk_retry::UnresponsiveWalkRetry::DEFAULT.pause;
+
     #[test]
     fn a_transiently_unresponsive_finished_app_gets_one_bounded_retry_then_proceeds() {
         let mut wait = LaunchWait::new(Some(Duration::from_secs(1)));
         let start = Instant::now();
-        let timed_out = Duration::from_millis(2_000);
+        let timed_out = Duration::from_secs(1);
         assert_eq!(
-            wait.step(start, start + timed_out, || false),
-            LaunchStep::Retry(cua_driver_core::walk_retry::UnresponsiveWalkRetry::DEFAULT.pause),
+            wait.unresponsive_pause(start, start + timed_out),
+            Some(PAUSE),
             "first timed-out attempt on a finished app should retry once after a grace pause"
         );
         // A second timed-out attempt exhausts the retry budget and proceeds to
         // classify the app as app_unresponsive.
-        let second = start + timed_out + Duration::from_millis(250);
+        let second = start + timed_out + PAUSE;
         assert_eq!(
-            wait.step(second, second + timed_out, || false),
-            LaunchStep::Proceed,
+            wait.unresponsive_pause(second, second + timed_out),
+            None,
             "persistent unresponsive app must proceed after the single bounded retry"
         );
     }
@@ -250,8 +258,8 @@ mod tests {
         );
         let later = start + Duration::from_millis(300);
         assert_eq!(
-            wait.step(later, later + Duration::from_millis(2_000), || false),
-            LaunchStep::Proceed,
+            wait.unresponsive_pause(later, later + Duration::from_secs(1)),
+            None,
             "already spent launch-wait budget must not add an unresponsive retry"
         );
     }
@@ -261,32 +269,27 @@ mod tests {
         let mut wait = LaunchWait::new(None);
         let start = Instant::now();
         assert_eq!(
-            wait.step(start, start + Duration::from_millis(2_000), || {
-                panic!("a node-only walk must not query launch state")
-            }),
-            LaunchStep::Proceed
+            wait.unresponsive_pause(start, start + Duration::from_secs(2)),
+            None
         );
     }
 
     #[test]
     fn a_slow_first_contact_timeout_skips_retry_when_it_would_overrun_backstop() {
-        // Under default timeout_ms=1000, safe ceiling is 6s; a 4s first attempt
-        // (e.g. enablement timeout + copy_top_level timeout) would project to
-        // 8.25s and risk tripping get_window_state's 7s backstop.
+        // Under timeout_ms=1000, the safe ceiling is 6s; a 4s first attempt
+        // would project to 8.25s and risk tripping get_window_state's 7s
+        // backstop.
         let mut tight = LaunchWait::new(Some(Duration::from_secs(1)));
         let start = Instant::now();
         let four_secs = Duration::from_secs(4);
-        assert_eq!(
-            tight.step(start, start + four_secs, || false),
-            LaunchStep::Proceed
-        );
+        assert_eq!(tight.unresponsive_pause(start, start + four_secs), None);
 
         // With a larger caller timeout_ms=5000 (safe ceiling 14s), the same 4s
         // attempt safely gets its single bounded retry.
         let mut roomy = LaunchWait::new(Some(Duration::from_secs(5)));
         assert_eq!(
-            roomy.step(start, start + four_secs, || false),
-            LaunchStep::Retry(cua_driver_core::walk_retry::UnresponsiveWalkRetry::DEFAULT.pause)
+            roomy.unresponsive_pause(start, start + four_secs),
+            Some(PAUSE)
         );
     }
 }

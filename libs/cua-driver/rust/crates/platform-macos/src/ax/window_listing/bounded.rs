@@ -99,7 +99,6 @@ mod tests {
     use crate::ax::bindings::{kAXErrorIllegalArgument, kAXErrorNoValue};
     use crate::ax::window_listing::{collect, tests::window as window_info};
     use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
 
     /// A fake AX element: CGWindowID, whether it is a sheet, its children.
     #[derive(Clone)]
@@ -269,13 +268,12 @@ mod tests {
             )
         };
         let timed_out = listing(kAXErrorCannotComplete);
-        assert_eq!(timed_out.listed, None);
         assert_eq!(timed_out.resolves(&window_info(1, 1)), Some(true));
         assert_eq!(timed_out.resolves(&window_info(2, 1)), None);
 
         // Any other error is an answer: that element has no CGWindowID.
         let no_id = listing(kAXErrorIllegalArgument);
-        assert_eq!(no_id.listed, Some(HashSet::from([1])));
+        assert_eq!(no_id.resolves(&window_info(1, 1)), Some(true));
         assert_eq!(no_id.resolves(&window_info(2, 1)), Some(false));
     }
 }
