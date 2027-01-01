@@ -570,8 +570,10 @@ pub(crate) fn walk_tree_reaching(
         // grant a fresh `timeout_ms` for reading and walking, capped so total
         // elapsed time stays within `2 * timeout_ms` (plus `WEB_CONTENT_WAIT`
         // when the Chromium enablement waits for the page tree) plus at most
-        // one clamped IPC slice. A snapshot grants nothing past its first
-        // deadline: every refresh below is clamped to `hard_deadline`.
+        // one clamped IPC slice. An app that stopped answering gets one retry
+        // with a deadline of its own, within the same ceiling plus the pause.
+        // A snapshot grants nothing past its first deadline: every refresh
+        // below is clamped to `hard_deadline`.
         let mut setup_deadline = time_limit.map(|limit| Instant::now() + limit);
         let hard_deadline = pacing.hard_deadline(setup_deadline);
         let mut launch_wait = LaunchWait::capped(time_limit, hard_deadline);
@@ -671,7 +673,7 @@ pub(crate) fn walk_tree_reaching(
                     window_id,
                     stop,
                     attempt_started,
-                    setup_deadline,
+                    &mut setup_deadline,
                     &mut launch_wait,
                     &mut waited_for_launch,
                     &mut budget,
@@ -706,7 +708,7 @@ pub(crate) fn walk_tree_reaching(
                     window_id,
                     stop,
                     attempt_started,
-                    setup_deadline,
+                    &mut setup_deadline,
                     &mut launch_wait,
                     &mut waited_for_launch,
                     &mut budget,
@@ -757,7 +759,7 @@ pub(crate) fn walk_tree_reaching(
                         window_id,
                         stop,
                         attempt_started,
-                        setup_deadline,
+                        &mut setup_deadline,
                         &mut launch_wait,
                         &mut waited_for_launch,
                         &mut budget,
@@ -1004,16 +1006,17 @@ fn resolve_cached_window_id<K: Eq + std::hash::Hash>(
     lookup()
 }
 
-/// Decide whether a setup-phase [`AxIpcStop`] returns immediately or retries
-/// while the app is still launching. Returns `Some(pause)` only when a launch
-/// retry is permitted.
+/// Decide whether a setup-phase [`AxIpcStop`] returns immediately or retries:
+/// while the app is still launching, or once after a finished app stopped
+/// answering, which starts `setup_deadline` afresh. Returns `Some(pause)` only
+/// when a retry is permitted.
 #[allow(clippy::too_many_arguments)]
 fn finish_setup_stop(
     pid: i32,
     window_id: Option<u32>,
     stop: AxIpcStop,
     attempt_started: Instant,
-    setup_deadline: Option<Instant>,
+    setup_deadline: &mut Option<Instant>,
     launch_wait: &mut LaunchWait,
     waited_for_launch: &mut bool,
     budget: &mut WalkBudget,
@@ -1047,8 +1050,14 @@ fn finish_setup_stop(
             None
         }
         LaunchStep::Proceed => {
-            budget.stop_for_app_unresponsive();
-            None
+            let Some((pause, deadline)) =
+                launch_wait.unresponsive_retry(attempt_started, Instant::now())
+            else {
+                budget.stop_for_app_unresponsive();
+                return None;
+            };
+            *setup_deadline = Some(deadline);
+            Some(pause)
         }
     }
 }
@@ -1902,6 +1911,64 @@ mod tests {
     use super::*;
     use cua_driver_core::accessibility::RowText;
     use std::cell::Cell;
+
+    /// arunsanna/cua#7: a finished app whose main thread stalls for a moment
+    /// gets one retry. The stall spent the whole setup deadline, so the retry
+    /// must start a fresh one, and it is not a launch wait.
+    #[test]
+    fn an_app_that_stopped_answering_is_retried_once_with_a_fresh_deadline() {
+        let own_pid = std::process::id() as i32;
+        let limit = std::time::Duration::from_millis(1000);
+        let mut budget = WalkBudget::new(1000, 10);
+        let mut launch_wait = LaunchWait::new(budget.time_limit());
+        let mut waited_for_launch = false;
+        let started = Instant::now().checked_sub(limit).expect("uptime");
+        let mut setup_deadline = Some(started + limit);
+        let mut stop = |stop, setup_deadline: &mut Option<Instant>, budget: &mut WalkBudget| {
+            finish_setup_stop(
+                own_pid,
+                Some(7),
+                stop,
+                started,
+                setup_deadline,
+                &mut launch_wait,
+                &mut waited_for_launch,
+                budget,
+            )
+        };
+        let pause = stop(AxIpcStop::AppUnresponsive, &mut setup_deadline, &mut budget)
+            .expect("the first stall is retried");
+        assert!(!budget.app_unresponsive());
+        assert!(setup_deadline.expect("deadline") > Instant::now() + pause);
+
+        let retried = setup_deadline;
+        assert_eq!(
+            stop(AxIpcStop::AppUnresponsive, &mut setup_deadline, &mut budget),
+            None
+        );
+        assert!(budget.app_unresponsive());
+        assert_eq!(setup_deadline, retried);
+        assert!(!waited_for_launch);
+
+        // A plain timeout is not proof of a stall, so it is never retried.
+        let mut budget = WalkBudget::new(1000, 10);
+        let mut launch_wait = LaunchWait::new(budget.time_limit());
+        let pause = finish_setup_stop(
+            own_pid,
+            Some(7),
+            AxIpcStop::Timeout,
+            started,
+            &mut setup_deadline,
+            &mut launch_wait,
+            &mut waited_for_launch,
+            &mut budget,
+        );
+        assert_eq!(pause, None);
+        assert_eq!(
+            budget.outcome().stop,
+            Some(cua_driver_core::walk_budget::WalkStop::Timeout)
+        );
+    }
 
     /// Issue #4039: an unresolved scope reports how many top-level AXWindows
     /// the SPI mapped to any CGWindowID, apart from how many there were.
@@ -3153,7 +3220,7 @@ mod tests {
             (AxIpcStop::Timeout, WalkStop::Timeout),
         ] {
             let t0 = Instant::now();
-            let setup_deadline = Some(t0 + limit);
+            let mut setup_deadline = Some(t0 + limit);
             let mut waited_for_enablement = false;
             let err = deadline_after_enablement(
                 ChromiumEnablement::Stopped(stop),
@@ -3167,6 +3234,8 @@ mod tests {
             assert!(!waited_for_enablement);
 
             let mut launch_wait = LaunchWait::new(Some(limit));
+            // The one retry of an app that stopped answering is spent.
+            assert!(launch_wait.unresponsive_retry(t0, t0).is_some());
             let mut waited_for_launch = false;
             let mut budget = WalkBudget::new(1_000, 50);
             // Pid 0 is never a launching app (see `ax::launch::tests`).
@@ -3175,7 +3244,7 @@ mod tests {
                 Some(1),
                 err,
                 t0,
-                setup_deadline,
+                &mut setup_deadline,
                 &mut launch_wait,
                 &mut waited_for_launch,
                 &mut budget,
