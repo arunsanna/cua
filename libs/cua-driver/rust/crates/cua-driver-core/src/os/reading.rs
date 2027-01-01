@@ -171,6 +171,9 @@ pub enum TreeScope {
         /// The code and name of the error that reading the windows gave.
         error: Option<(i32, &'static str)>,
         seen: Option<TreeCount>,
+        /// It is an alert or dialog, which blocks the app until it is
+        /// dismissed. Another read does not resolve it.
+        dialog: bool,
     },
 }
 

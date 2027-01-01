@@ -183,6 +183,18 @@ impl Guard {
         }
     }
 
+    /// [`Self::send`] for a real click at the screen `point`.
+    pub(crate) fn send_click<T>(
+        &self,
+        point: (f64, f64),
+        action: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match &self.hold {
+            Some(hold) => hold.send_click(point, action),
+            None => action(),
+        }
+    }
+
     /// Whether the window did come forward. Otherwise the input is addressed
     /// to its process.
     pub(crate) fn assisted(&self) -> bool {

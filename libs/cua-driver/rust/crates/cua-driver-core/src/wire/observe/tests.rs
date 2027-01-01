@@ -43,6 +43,7 @@ const UNRESOLVED: TreeScope = TreeScope::Unresolved {
     windows: 2,
     error: None,
     seen: None,
+    dialog: false,
 };
 
 fn uia(barred: Option<IntegrityBar>, legacy: bool, occluded: bool) -> TreeSource {
@@ -212,6 +213,7 @@ fn a_popup_names_the_window_that_holds_its_rows() {
         windows: 2,
         error: Some((-25204, "kAXErrorCannotComplete")),
         seen: None,
+        dialog: false,
     };
     let tree = read(0, None, ax(scope));
     let mut shortfall = Shortfall::of(&tree, false, false, OsCapabilities::MACOS).unwrap();
@@ -231,6 +233,36 @@ fn a_popup_names_the_window_that_holds_its_rows() {
         "{reason}"
     );
     assert!(reason.contains("window_id 77"), "{reason}");
+}
+
+/// Re-reading never resolves an alert without an accessibility window, so the
+/// next step is the click that dismisses it (arunsanna/cua#32). A popup whose
+/// elements another window holds keeps that route.
+#[test]
+fn an_unlisted_dialog_names_the_click_that_dismisses_it() {
+    let scope = TreeScope::Unresolved {
+        windows: 2,
+        error: None,
+        seen: None,
+        dialog: true,
+    };
+    let tree = read(0, None, ax(scope));
+    let mut shortfall = Shortfall::of(&tree, false, false, OsCapabilities::MACOS).unwrap();
+    assert!(shortfall.is_unresolved());
+    let (next, reason) = shortfall.next.unwrap();
+    assert_eq!(next, "foreground");
+    for said in [
+        "alert or dialog",
+        "call click with this window_id",
+        "delivery_mode:\"foreground\"",
+        "Only a click by x,y",
+        "drag, press_key and type_text",
+    ] {
+        assert!(reason.contains(said), "{reason}");
+    }
+    assert!(!reason.contains("read the window again"), "{reason}");
+    shortfall.held_by(WindowId(77));
+    assert_eq!(shortfall.next, Some(IN_FRONT));
 }
 
 #[test]

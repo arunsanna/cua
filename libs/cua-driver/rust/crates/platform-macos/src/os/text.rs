@@ -16,7 +16,9 @@ use super::{
         LOCKED_KEYS_STOPPED,
     },
     pixel_focus::focus_by_pixel,
-    refuse::{input_failed, needs_window, refuse_if_disabled},
+    refuse::{
+        input_failed, needs_window, refuse_if_disabled, refuse_unproven_panel, KEYBOARD_INPUT,
+    },
     value::is_binding_target_role,
     Native,
 };
@@ -125,6 +127,7 @@ impl Native {
         if window.is_none() && forwarder.is_some() {
             return Err(needs_window());
         }
+        refuse_unproven_panel(KEYBOARD_INPUT, pid, window).await?;
         let mut aim = TextAim {
             window,
             element: element.zip(index),

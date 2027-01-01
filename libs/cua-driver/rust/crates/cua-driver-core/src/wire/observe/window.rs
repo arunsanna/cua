@@ -40,6 +40,7 @@ pub(crate) fn silent_tree<S>(
                     windows: 0,
                     error: None,
                     seen: None,
+                    dialog: false,
                 },
                 launch_wait: Duration::ZERO,
             },

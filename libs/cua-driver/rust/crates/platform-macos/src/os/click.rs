@@ -929,8 +929,9 @@ impl PixelClick {
         } = &input.action;
         let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
         let (prompt, button) = (input.call.prompt, pointer(button));
-        front
-            .send(|| click_desktop(prompt, point, button, *count, &modifiers, false, &|| Ok(())))?;
+        front.send_click(point, || {
+            click_desktop(prompt, point, button, *count, &modifiers, false, &|| Ok(()))
+        })?;
         Ok(point)
     }
 

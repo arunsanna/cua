@@ -47,6 +47,23 @@ const BY_PIXEL: (&str, &str) = (
     "it has nothing an element token could name: act by pixel (x,y) from a screenshot",
 );
 
+/// A window of the app whose elements could not be told from another's.
+const IN_FRONT: (&str, &str) = (
+    "foreground",
+    "background input could reach another window of the app, so it is refused: read the window \
+     again, or act with delivery_mode:\"foreground\"",
+);
+
+/// An alert that accessibility does not list takes nothing but a real click
+/// (arunsanna/cua#32).
+const CLICK_DIALOG: (&str, &str) = (
+    "foreground",
+    "it is an alert or dialog that accessibility does not list, and it blocks the app until it is \
+     dismissed: call click with this window_id, the x,y of its button in the screenshot and \
+     delivery_mode:\"foreground\". Only a click by x,y reaches it: drag, press_key and type_text \
+     to it are refused, because nothing proves they would reach it",
+);
+
 impl Shortfall {
     fn new(reason: impl Into<String>, next: Option<(&'static str, &'static str)>) -> Self {
         Self {
@@ -77,6 +94,7 @@ impl Shortfall {
             ". It is a popup whose items are in the tree of window_id {id}: read that window and \
              act by element_token"
         ));
+        self.next = Some(IN_FRONT);
         self.host = Some(host);
     }
 
@@ -120,7 +138,15 @@ impl Shortfall {
                         )),
                     ))
                 }
-                (_, TreeScope::Unresolved { windows, error, .. }) => {
+                (
+                    _,
+                    TreeScope::Unresolved {
+                        windows,
+                        error,
+                        dialog,
+                        ..
+                    },
+                ) => {
                     let evidence = match error {
                         Some((code, name)) => {
                             format!("reading its windows failed with {code} ({name})")
@@ -134,12 +160,7 @@ impl Shortfall {
                             "{UNRESOLVED}: the app has this window, but {evidence}. Rows of its \
                              other windows are left out"
                         ),
-                        Some((
-                            "foreground",
-                            "background input could reach another window of the app, so it is \
-                             refused: read the window again, or act with \
-                             delivery_mode:\"foreground\"",
-                        )),
+                        Some(if *dialog { CLICK_DIALOG } else { IN_FRONT }),
                     ))
                 }
                 (_, TreeScope::Matched) => nothing("ax_tree_empty"),

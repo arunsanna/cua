@@ -1546,6 +1546,23 @@ pub unsafe fn copy_ax_windows_or_error(element: AXUIElementRef) -> Result<Vec<Ax
         .unwrap_or_default())
 }
 
+/// CGWindowIDs of `pid`'s `AXWindows`, or `None` when that list cannot be
+/// read. `None` means "unknown", never "no windows", so callers must not treat
+/// it as proof that a window lacks an AX counterpart.
+pub(crate) fn ax_window_ids_of_pid(pid: i32) -> Option<std::collections::HashSet<u32>> {
+    let app = Ax::app_within(pid, crate::window_kind::AX_READ_TIMEOUT_SECONDS)?;
+    // SAFETY: the application and each window are owned for their reads.
+    unsafe {
+        let windows = elements_of(&read_attr(*app, "AXWindows").ok()??)?;
+        Some(
+            windows
+                .iter()
+                .filter_map(|window| ax_get_window_id(**window))
+                .collect(),
+        )
+    }
+}
+
 pub fn ax_error_name(error: AXError) -> &'static str {
     match error {
         kAXErrorFailure => "kAXErrorFailure",

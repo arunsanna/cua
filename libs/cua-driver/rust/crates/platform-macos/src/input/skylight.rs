@@ -17,6 +17,7 @@ use crate::events::{AxSignal, AxWait};
 use crate::focus::front::Turn;
 use crate::focus::held_app::ActivationLease;
 use crate::key_focus_guard::KEY_FOCUS;
+use crate::windows::WindowDescription;
 use core_graphics::geometry::{CGPoint, CGRect};
 use cua_driver_core::{
     desktop_state::{desktop, Dispatch, Mode, Window, Worker},
@@ -1377,6 +1378,7 @@ fn await_key_focus_within(
 /// call acts on it. A modal dialog or panel (LibreOffice's Tip of the Day,
 /// Confirmation after File > Reload, Delete Contents) holds focus after an
 /// earlier step; the agent otherwise only sees a bare window id and retries.
+/// A panel that accessibility does not list takes only the foreground click.
 fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
     let Some((id, title)) = blocker else {
         return message;
@@ -1389,8 +1391,25 @@ fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
     format!(
         "{message}. Focus is held by {name}, most likely an open dialog or panel: \
          get_window_state it, answer it (click its OK, Yes or Close button, or press_key \
-         escape on that window_id), then repeat this call"
+         escape on that window_id; if it lists no elements, click the button by x,y from its \
+         screenshot with delivery_mode:\"foreground\"), then repeat this call"
     )
+}
+
+/// The other window of the app that keeps `target_wid` from taking focus, for
+/// a refusal to name: the visible modal `panel`, else the window accessibility
+/// reports `focused`. That one counts only while it is on screen: a hidden
+/// window tab keeps its CGWindowID and can stay `AXFocusedWindow`, but nobody
+/// can act on it (arunsanna/cua#32).
+fn blocking_window(
+    target_wid: u32,
+    panel: Option<WindowDescription>,
+    focused: Option<WindowDescription>,
+) -> Option<WindowDescription> {
+    panel
+        .into_iter()
+        .chain(focused.filter(|window| window.is_on_screen))
+        .find(|window| window.window_id != target_wid)
 }
 
 /// Whether `title` names a window an app opens by itself on first start and
@@ -1578,7 +1597,7 @@ fn enter_exact_window_key_with(
     read_order: impl FnOnce() -> Vec<u32>,
     mut post_records_for: impl FnMut(Option<u32>) -> bool,
     ax_focus: impl FnMut() -> bool,
-    describe_blocker: impl FnOnce(u32) -> String,
+    find_blocker: impl FnOnce(Option<u32>) -> Option<WindowDescription>,
 ) -> Result<WindowKeyScope, String> {
     enter_exact_window_key_with_policy::<()>(
         pid,
@@ -1590,7 +1609,7 @@ fn enter_exact_window_key_with(
         read_order,
         |previous| (post_records_for(previous), None),
         ax_focus,
-        describe_blocker,
+        find_blocker,
     )
 }
 
@@ -1606,7 +1625,7 @@ fn enter_exact_window_key_with_policy<T>(
     read_order: impl FnOnce() -> Vec<u32>,
     mut post_records_for: impl FnMut(Option<u32>) -> (bool, Option<T>),
     mut ax_focus: impl FnMut() -> bool,
-    describe_blocker: impl FnOnce(u32) -> String,
+    find_blocker: impl FnOnce(Option<u32>) -> Option<WindowDescription>,
 ) -> Result<WindowKeyScope, String> {
     let read_focus = RefCell::new(read_focus);
     let mut read_order = Some(read_order);
@@ -1633,7 +1652,7 @@ fn enter_exact_window_key_with_policy<T>(
             posted: ax_focus(),
             observed: None,
         },
-        describe_blocker,
+        find_blocker,
         |_, _, _| {},
         || false,
     )
@@ -1652,7 +1671,7 @@ fn enter_exact_window_key_bounded<T>(
     read_order: impl FnOnce(Option<u32>) -> Vec<u32>,
     mut post_records_for: impl FnMut(Option<u32>) -> (PrimeAttempt, Option<T>),
     mut ax_focus: impl FnMut() -> PrimeAttempt,
-    describe_blocker: impl FnOnce(u32) -> String,
+    find_blocker: impl FnOnce(Option<u32>) -> Option<WindowDescription>,
     on_rollback: impl FnOnce(KeyPrime, Option<u32>, Vec<u32>),
     should_stop: impl Fn() -> bool,
 ) -> Result<WindowKeyScope, KeyPrimeFailure> {
@@ -1733,13 +1752,11 @@ fn enter_exact_window_key_bounded<T>(
                     if should_stop() {
                         KeyPrimeFailure::Stopped(scope_stopped_message(target_wid))
                     } else {
-                        let described = blocker
-                            .filter(|&own| own != target_wid)
-                            .map(|own| (own, describe_blocker(own)));
+                        let named = find_blocker(blocker);
                         KeyPrimeFailure::Unconfirmed {
                             message: with_blocker_hint(
                                 message,
-                                described.as_ref().map(|(id, t)| (*id, t.as_str())),
+                                named.as_ref().map(|w| (w.window_id, w.title.as_str())),
                             ),
                             blocker,
                         }
@@ -1940,15 +1957,23 @@ fn enter_exact_window_key_once(
                 observed,
             }
         },
-        |own| {
+        |focused| {
+            use crate::{event_cache::Bounded::Ready, windows};
             if scope_cancelled_or_expired(cancel, deadline) {
-                return String::new();
+                return None;
             }
             set_scope_phase(phase, crate::ax::exact_target::GATE_PHASE_WINDOWSERVER);
-            match crate::windows::describe_window_coalesced_within(own, deadline) {
-                crate::event_cache::Bounded::Ready(Some(info)) => info.title,
-                _ => String::new(),
-            }
+            let panel = match windows::on_screen_descriptions_shared_within(deadline) {
+                Ready(shown) => windows::modal_panel_in(&shown, pid),
+                _ => None,
+            };
+            let focused = focused.filter(|&own| own != target_wid).and_then(|own| {
+                match windows::describe_window_coalesced_within(own, deadline) {
+                    Ready(window) => window,
+                    _ => None,
+                }
+            });
+            blocking_window(target_wid, panel, focused)
         },
         |primed, previous, order_before| {
             rolled_back.set(true);
@@ -3493,10 +3518,10 @@ fn window_focused(pid: pid_t, window_id: u32) -> bool {
 
 /// Why `target_wid` could not take focus, as a caller-actionable suffix for
 /// the refusal: the target window no longer exists (closed before focus could
-/// be confirmed), another window of the app holds focus (an open modal dialog,
-/// e.g. LibreOffice "Delete Contents"), or the target is not a visible window
-/// (a closed Chrome omnibox popup) and can never be key. Empty when none of
-/// those is proven.
+/// be confirmed), an alert or dialog blocks the app, another visible window of
+/// the app holds focus (e.g. LibreOffice "Delete Contents"), or the target is
+/// not a visible window (a closed Chrome omnibox popup) and can never be key.
+/// Empty when none of those is proven.
 fn focus_failure_hint(pid: pid_t, target_wid: u32) -> String {
     // A blocked app cannot take focus, and asking it for its focused window
     // would only wait out the timeout again (#9253).
@@ -3506,58 +3531,84 @@ fn focus_failure_hint(pid: pid_t, target_wid: u32) -> String {
     let target = crate::windows::describe_window(target_wid);
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid)
         .filter(|focused| !focused.is(target_wid))
-        .map(|focused| focused.own);
-    focus_failure_hint_from(
+        .and_then(|focused| crate::windows::describe_window(focused.own));
+    let blocker = blocking_window(
         target_wid,
-        target.as_ref().map(|window| {
-            window.is_on_screen && window.bounds.width >= 2.0 && window.bounds.height >= 2.0
-        }),
-        focused.map(|window_id| {
-            let title = crate::windows::describe_window(window_id)
-                .map(|window| window.title)
-                .unwrap_or_default();
-            (window_id, title)
-        }),
-    )
+        crate::windows::frontmost_modal_panel(pid),
+        focused,
+    );
+    focus_failure_hint_from(target_wid, target.as_ref(), blocker.as_ref())
 }
 
+/// How to answer an alert, whether or not accessibility lists it.
+const ANSWER_ALERT: &str = "get_window_state it, then click its button by element_token, or, \
+                            if it lists no elements, by x,y from its screenshot with \
+                            delivery_mode:\"foreground\"";
+
+/// [`focus_failure_hint`] over the target as WindowServer describes it and the
+/// [`blocking_window`].
 fn focus_failure_hint_from(
     target_wid: u32,
-    target_visible: Option<bool>,
-    focused_other: Option<(u32, String)>,
+    target: Option<&WindowDescription>,
+    blocker: Option<&WindowDescription>,
 ) -> String {
-    match (target_visible, focused_other) {
-        (None, Some((window_id, title))) => format!(
+    let named = blocker.map(|window| {
+        let WindowDescription {
+            window_id, title, ..
+        } = window;
+        (
+            format!("window_id {window_id} \"{title}\""),
+            window.is_modal_panel(),
+        )
+    });
+    let Some(target) = target else {
+        let focused = named.map_or_else(String::new, |(focused, _)| {
+            format!("; the app's focused window is {focused}")
+        });
+        return format!(
             ": window_id {target_wid} no longer exists (it closed before focus could be \
-             confirmed); the app's focused window is window_id {window_id} \"{title}\""
+             confirmed){focused}"
+        );
+    };
+    let unseen =
+        !(target.is_on_screen && target.bounds.width >= 2.0 && target.bounds.height >= 2.0);
+    match named {
+        Some((panel, true)) => format!(
+            ": {panel} of the same app holds focus: it is an alert or dialog that blocks the \
+             app and must be dismissed first; {ANSWER_ALERT}"
         ),
-        (None, None) => format!(
-            ": window_id {target_wid} no longer exists (it closed before focus could be \
-             confirmed)"
+        _ if !unseen && target.is_modal_panel() => format!(
+            ": the target is an alert or dialog that accessibility does not report as focused, \
+             so only a click where no other window covers it is delivered; {ANSWER_ALERT}"
         ),
-        (Some(false), Some((window_id, title))) => format!(
+        Some((focused, _)) if unseen => format!(
             ": the target is not a visible window and cannot take keyboard focus; the \
-             app's focused window is window_id {window_id} \"{title}\", act on that instead"
+             app's focused window is {focused}, act on that instead"
         ),
-        (Some(false), None) => {
+        None if unseen => {
             ": the target is not a visible window and cannot take keyboard focus".to_owned()
         }
-        (Some(true), Some((window_id, title))) => format!(
-            ": window_id {window_id} \"{title}\" of the same app holds focus (an open \
+        Some((focused, _)) => format!(
+            ": {focused} of the same app holds focus (an open \
              dialog or panel); act on that window_id, or close it first"
         ),
-        (Some(true), None) => String::new(),
+        None => String::new(),
     }
 }
 
 /// Whether another window of `pid` than `target_wid` holds the keyboard focus.
 /// AppKit hands pid-routed keys to its key window, so keys meant for
 /// `target_wid` would type into that sibling instead (#3574). An app that
-/// reports no focused window keeps best-effort delivery.
+/// reports no focused window keeps best-effort delivery. A reported window
+/// that is off screen (a hidden tab) is not a holder by itself, but it is while
+/// a modal panel is on screen, even when that panel is the target: then nothing
+/// shows that the panel has the focus.
 pub fn sibling_window_focused(pid: pid_t, target_wid: u32) -> bool {
     sibling_holds_focus(
         crate::ax::bindings::focused_window_id_of_pid(pid),
         target_wid,
+        |own| crate::windows::describe_window(own).is_some_and(|window| window.is_on_screen),
+        || crate::windows::frontmost_modal_panel(pid).is_some(),
     )
 }
 
@@ -3589,8 +3640,30 @@ pub(crate) fn sibling_focus_refusal(pid: pid_t, target_wid: u32, started: bool) 
 fn sibling_holds_focus(
     focused: Option<crate::ax::exact_target::AxWindowId>,
     target_wid: u32,
+    on_screen: impl FnOnce(u32) -> bool,
+    panel_visible: impl FnOnce() -> bool,
 ) -> bool {
-    focused.is_some_and(|window| !window.is(target_wid))
+    focused
+        .is_some_and(|window| !window.is(target_wid) && (on_screen(window.own) || panel_visible()))
+}
+
+/// Whether input reaches `target` with its app in front and `key` as the
+/// reported focus. Pid-routed input only needs that no other window is it;
+/// global `hid` input needs the target. WindowServer routes a real click by
+/// position, so `click_lands` proves it too: on a modal panel that accessibility
+/// does not list, at a point nothing covers. Keys and drags follow the focus
+/// and get no such exception.
+fn delivery_proven(
+    hid: bool,
+    key: Option<crate::ax::exact_target::AxWindowId>,
+    target: u32,
+    click_lands: impl FnOnce() -> bool,
+) -> bool {
+    match key {
+        Some(window) if window.is(target) => true,
+        None if !hid => true,
+        _ => click_lands(),
+    }
 }
 
 fn front_psn() -> Option<Psn> {
@@ -3706,6 +3779,8 @@ impl ForegroundTarget {
 /// and key window across a contiguous run, and owns the handback on drop.
 pub(crate) struct ForegroundHold {
     target: ForegroundTarget,
+    /// The target is a modal panel that accessibility does not list.
+    ax_less_panel: bool,
     held: Held,
 }
 
@@ -3756,7 +3831,11 @@ impl ForegroundHold {
             hid,
             owner_verified,
         } = target;
-        let hold = |held| Self { target, held };
+        let hold = |held| Self {
+            target,
+            ax_less_panel: false,
+            held,
+        };
         let context = Dispatch::current();
         context.check()?;
         if hid && !owner_verified {
@@ -3787,6 +3866,13 @@ impl ForegroundHold {
         };
         let current_key = focused_window(pid, wid);
         let exact = keeps_exact_focus(previous, psn, current_key, wid);
+        // A target that accessibility reports as focused is listed by it.
+        let ax_less_panel = !exact && hid && crate::windows::is_ax_less_modal_panel(pid, wid);
+        let hold = |held| Self {
+            target,
+            ax_less_panel,
+            held,
+        };
         if direct {
             // No handback, process inventory, previous key-window query or
             // polling. A global HID event still needs an exact destination.
@@ -3806,7 +3892,9 @@ impl ForegroundHold {
         let previous_pid =
             pid_of(previous).ok_or_else(|| anyhow::anyhow!("unknown prior front process"))?;
         let previous_key = if previous_pid == pid {
-            current_key
+            // AppKit picks the next key window once the panel closes. Handing key
+            // back to the reported window could switch to a hidden tab.
+            current_key.filter(|_| !ax_less_panel)
         } else {
             crate::ax::bindings::focused_window_id_of_pid(previous_pid)
         };
@@ -3880,7 +3968,8 @@ impl ForegroundHold {
                 crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
                 status == 0
             };
-            let fronted = || front_psn() == Some(psn) && window_focused(pid, wid);
+            let fronted =
+                || front_psn() == Some(psn) && (ax_less_panel || window_focused(pid, wid));
             if let Some(activate) = activate {
                 activate(pid, wid);
             } else {
@@ -3911,20 +4000,43 @@ impl ForegroundHold {
     /// the target needs first (enablement, element focus, a settle) belongs
     /// before this call, while the loan is still being acquired.
     pub(crate) fn send<T>(&self, action: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.send_to(None, action)
+    }
+
+    /// [`Self::send`] for a real click at the screen `point`, which also reaches
+    /// a modal panel that accessibility does not list (arunsanna/cua#32).
+    pub(crate) fn send_click<T>(
+        &self,
+        point: (f64, f64),
+        action: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.send_to(Some(point), action)
+    }
+
+    fn send_to<T>(
+        &self,
+        click: Option<(f64, f64)>,
+        action: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let ForegroundTarget {
             pid, window, hid, ..
         } = self.target;
+        let proven = |psn: Psn| {
+            use crate::windows::{window_covering, Cover};
+            front_psn() == Some(psn)
+                && delivery_proven(hid, focused_window(pid, window), window, || {
+                    click
+                        .filter(|_| self.ax_less_panel)
+                        .is_some_and(|(x, y)| window_covering(window, x, y) == Cover::Uncovered)
+                })
+        };
         let context = Dispatch::current();
         match &self.held {
             Held::Unassisted => action(),
             Held::Direct { exact, psn } => {
                 context.admit()?;
                 if !exact && hid {
-                    anyhow::ensure!(
-                        front_psn() == Some(*psn)
-                            && focused_window(pid, window).is_some_and(|w| w.is(window)),
-                        not_focused(String::new())
-                    );
+                    anyhow::ensure!(proven(*psn), not_focused(focus_failure_hint(pid, window)));
                 }
                 deliver_then_repin_overlay(action)
             }
@@ -3937,9 +4049,8 @@ impl ForegroundHold {
                 deliver_then_repin_overlay(|| {
                     worker
                         .validate(|| {
-                            let key = focused_window(pid, window);
                             anyhow::ensure!(
-                                front_psn() == Some(*psn) && key.map_or(!hid, |w| w.is(window)),
+                                proven(*psn),
                                 not_focused(focus_failure_hint(pid, window))
                             );
                             Ok(())
@@ -4037,20 +4148,92 @@ mod tests {
         reset_windowserver_connection_invalid_for_test();
     }
 
+    fn window(window_id: u32, title: &str) -> WindowDescription {
+        WindowDescription {
+            title: title.into(),
+            ..crate::windows::fixture(window_id, 76619, 0, [591.0, 155.0, 410.0, 432.0])
+        }
+    }
+
+    fn alert(window_id: u32) -> WindowDescription {
+        WindowDescription {
+            layer: 8,
+            ..window(window_id, "")
+        }
+    }
+
+    fn hidden(window_id: u32, title: &str) -> WindowDescription {
+        WindowDescription {
+            is_on_screen: false,
+            ..window(window_id, title)
+        }
+    }
+
     #[test]
     fn focus_failure_names_the_dialog_that_holds_focus() {
-        let hint =
-            focus_failure_hint_from(3990, Some(true), Some((3991, "Delete Contents".into())));
+        let dialog = window(3991, "Delete Contents");
+        let hint = focus_failure_hint_from(1069, Some(&window(1069, "Calc")), Some(&dialog));
         assert!(hint.contains("window_id 3991"), "{hint}");
         assert!(hint.contains("Delete Contents"), "{hint}");
+        assert!(hint.contains("of the same app holds focus"), "{hint}");
+    }
+
+    /// arunsanna/cua#32: typing into Terminal's live window 13959 failed while
+    /// alert 13978 was open and AXFocusedWindow named the hidden tab 13949.
+    #[test]
+    fn focus_failure_names_the_visible_alert_before_the_focused_sibling() {
+        let target = window(13959, "live");
+        for focused in [hidden(13949, "tab"), window(13950, "sibling")] {
+            let blocker = blocking_window(13959, Some(alert(13978)), Some(focused));
+            let hint = focus_failure_hint_from(13959, Some(&target), blocker.as_ref());
+            assert!(
+                hint.contains("window_id 13978 \"\" of the same app holds focus"),
+                "{hint}"
+            );
+            assert!(hint.contains("alert or dialog"), "{hint}");
+            assert!(hint.contains("must be dismissed first"), "{hint}");
+            assert!(hint.contains("delivery_mode:\"foreground\""), "{hint}");
+            assert!(!hint.contains("1394") && !hint.contains("13950"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_tab_is_never_the_window_to_act_on() {
+        assert_eq!(
+            blocking_window(13959, None, Some(hidden(13949, "tab"))),
+            None
+        );
+        let visible = window(3991, "Delete Contents");
+        assert_eq!(
+            blocking_window(1069, None, Some(visible.clone())),
+            Some(visible.clone())
+        );
+        // The target never blocks itself; a panel behind it is not looked for.
+        assert_eq!(blocking_window(13978, Some(alert(13978)), None), None);
+        assert_eq!(
+            blocking_window(13978, Some(alert(13978)), Some(visible.clone())),
+            Some(visible)
+        );
+    }
+
+    #[test]
+    fn focus_failure_on_an_alert_says_which_input_it_takes() {
+        let hint = focus_failure_hint_from(13978, Some(&alert(13978)), None);
+        assert!(hint.contains("the target is an alert"), "{hint}");
+        assert!(hint.contains("only a click"), "{hint}");
+        assert!(hint.contains("delivery_mode:\"foreground\""), "{hint}");
     }
 
     #[test]
     fn focus_failure_on_an_invisible_target_says_it_cannot_be_key() {
-        let hint = focus_failure_hint_from(2496, Some(false), Some((2497, "Morrowglass".into())));
+        let popup = hidden(2498, "");
+        let hint = focus_failure_hint_from(2498, Some(&popup), Some(&window(2497, "Morrowglass")));
         assert!(hint.contains("not a visible window"), "{hint}");
         assert!(hint.contains("window_id 2497"), "{hint}");
-        assert_eq!(focus_failure_hint_from(2496, Some(true), None), "");
+        assert_eq!(
+            focus_failure_hint_from(2497, Some(&window(2497, "Morrowglass")), None),
+            ""
+        );
     }
 
     #[test]
@@ -4060,7 +4243,7 @@ mod tests {
         assert!(alone.contains("no longer exists"), "{alone}");
         assert!(alone.contains("closed"), "{alone}");
 
-        let with_other = focus_failure_hint_from(122, None, Some((130, "Other Window".into())));
+        let with_other = focus_failure_hint_from(122, None, Some(&window(130, "Other Window")));
         assert!(with_other.contains("window_id 122"), "{with_other}");
         assert!(with_other.contains("no longer exists"), "{with_other}");
         assert!(with_other.contains("window_id 130"), "{with_other}");
@@ -4184,12 +4367,39 @@ mod tests {
 
     #[test]
     fn keys_are_refused_only_while_a_sibling_window_holds_focus() {
-        assert!(sibling_holds_focus(Some(AxWindowId::window(237)), 235));
-        assert!(!sibling_holds_focus(Some(AxWindowId::window(235)), 235));
+        let visible = |focused| sibling_holds_focus(focused, 235, |_| true, || false);
+        assert!(visible(Some(AxWindowId::window(237))));
+        assert!(!visible(Some(AxWindowId::window(235))));
         // A sheet attached to the target answers to the target's id.
         let sheet = AxWindowId::sheet(240, 235);
-        assert!(!sibling_holds_focus(Some(sheet), 235));
-        assert!(!sibling_holds_focus(None, 235));
+        assert!(!visible(Some(sheet)));
+        assert!(!visible(None));
+        // A hidden tab holds nothing by itself. While an alert is on screen,
+        // the target or not, keys are refused.
+        let hidden = |panel_visible| {
+            let tab = Some(AxWindowId::window(237));
+            sibling_holds_focus(tab, 235, |_| false, || panel_visible)
+        };
+        assert!(!hidden(false));
+        assert!(hidden(true));
+    }
+
+    #[test]
+    fn only_a_click_reaches_a_panel_accessibility_does_not_list() {
+        let (panel, tab) = (13978, Some(AxWindowId::window(13949)));
+        for key in [tab, None] {
+            assert!(delivery_proven(true, key, panel, || true));
+            // Keys, a drag, or a click where the panel is covered.
+            assert!(!delivery_proven(true, key, panel, || false));
+        }
+        assert!(!delivery_proven(false, tab, panel, || false));
+        // Unchanged: no reported focus keeps best-effort pid delivery, and
+        // the reported focus proves every kind.
+        assert!(delivery_proven(false, None, panel, || false));
+        for hid in [false, true] {
+            let own = Some(AxWindowId::window(panel));
+            assert!(delivery_proven(hid, own, panel, || false));
+        }
     }
 
     #[test]
@@ -4799,7 +5009,7 @@ mod key_prime_tests {
             },
             |_| panic!("must not post key records when already settled"),
             || panic!("must not set AXFocusedWindow when already settled"),
-            |_| panic!("must not describe blocker"),
+            |_| panic!("must not look for a blocker"),
         )
         .expect("already settled");
         assert!(!scope.posted_records());
@@ -4829,7 +5039,7 @@ mod key_prime_tests {
                 true
             },
             || panic!("ax"),
-            |_| String::new(),
+            |_| None,
         )
         .expect("primed");
         assert!(scope.posted_records());
@@ -5401,7 +5611,7 @@ mod press_key_ipc_tests {
                 (true, Some(initial_gen))
             },
             || panic!("ax_focus must not run"),
-            |_| String::new(),
+            |_| None,
         )
         .expect("first prime succeeds");
         assert!(scope.posted_records());
@@ -5422,7 +5632,7 @@ mod press_key_ipc_tests {
             || panic!("must skip app_window_order when already primed"),
             |_| panic!("must not re-post key records when already primed"),
             || panic!("must not call ax_focus when already primed"),
-            |_| String::new(),
+            |_| None,
         )
         .expect("second call hits primed cache");
         assert!(!scope.posted_records());
@@ -5439,7 +5649,7 @@ mod press_key_ipc_tests {
             || panic!("must not read order"),
             |_| panic!("must not post"),
             || panic!("must not ax_focus"),
-            |_| String::new(),
+            |_| None,
         )
         .expect("settled");
         assert!(!scope.posted_records());
@@ -5463,7 +5673,7 @@ mod press_key_ipc_tests {
                     (true, Some(1u64))
                 },
                 || panic!("ax_focus"),
-                |_| String::new(),
+                |_| None,
             )
             .expect("sheet primed");
             assert_eq!(sheet_posts.get(), 1);
@@ -5486,7 +5696,7 @@ mod press_key_ipc_tests {
             || vec![7, 8],
             |_| (true, Some(1u64)),
             || panic!("ax_focus"),
-            |_| String::new(),
+            |_| None,
         )
         .expect("multi-window primed");
         assert!(scope.needs_blocking_release());
@@ -5505,7 +5715,7 @@ mod press_key_ipc_tests {
             || vec![7],
             |_| (false, None),
             || true,
-            |_| String::new(),
+            |_| None,
         )
         .expect("ax_focus primed");
         assert_eq!(scope.primed, KeyPrime::AxFocusedWindow);
@@ -5524,7 +5734,7 @@ mod press_key_ipc_tests {
             || panic!("must skip order"),
             |_| (true, None),
             || panic!("ax_focus"),
-            |_| String::new(),
+            |_| None,
         )
         .expect("unconfirmed post still routes_to target");
         assert_eq!(scope.primed, KeyPrime::KeyRecords);
@@ -5784,7 +5994,7 @@ mod press_key_ipc_tests {
                 )
             },
             || panic!("ax_focus must not run after stop"),
-            |_| panic!("describe_blocker must not run after stop"),
+            |_| panic!("must not look for a blocker after stop"),
             |method, prev, order| *rolled.borrow_mut() = Some((method, prev, order)),
             || stop.get(),
         )
@@ -5819,7 +6029,7 @@ mod press_key_ipc_tests {
                 )
             },
             || panic!("ax_focus"),
-            |_| panic!("describe_blocker"),
+            |_| panic!("must not look for a blocker"),
             |_, _, _| rolled2.set(true),
             || stop2.get(),
         )

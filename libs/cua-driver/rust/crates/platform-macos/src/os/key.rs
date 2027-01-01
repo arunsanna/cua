@@ -20,7 +20,7 @@ use super::{
     },
     pixel_focus::focus_by_pixel,
     popup::is_page_drawn_dropdown_within,
-    refuse::needs_window,
+    refuse::{needs_window, refuse_unproven_panel, KEYBOARD_INPUT},
     text::{
         classify_target_web_area, is_browser_pid, is_chromium_embedder, web_readback_is_untrusted,
         window_focus_is_browser_chrome_field, WebAreaClassification,
@@ -752,6 +752,7 @@ impl Native {
             InvalidateWindowCacheGuard::new()
         };
         let (element_index, window, element) = self.target(input)?;
+        refuse_unproven_panel(KEYBOARD_INPUT, pid, window).await?;
         validate_post_target(pid)?;
         let mut key = input.action.key.clone();
         let mut modifiers = input.action.modifiers.clone();

@@ -11,7 +11,7 @@ use super::{
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
     pixel_route::{self, PointerGesture},
     px_frame,
-    refuse::{bad_argument, needs_window},
+    refuse::{bad_argument, needs_window, refuse_unproven_panel},
     window_target::native_window_id,
     Native,
 };
@@ -132,6 +132,7 @@ impl Native {
         let button = button(&input.action)?;
         let pid = input.pid as i32;
         let wid = native_window_id(input.window_id)?.ok_or_else(needs_window)?;
+        refuse_unproven_panel("drag", pid, Some(wid)).await?;
         let ratio = self.screenshot_scale(&input.call, pid, Some(wid))?;
         let (frame, _) = px_frame::resolve_for(input.call.delivery, pid, wid).await?;
         let waypoints: Vec<Aim> = input

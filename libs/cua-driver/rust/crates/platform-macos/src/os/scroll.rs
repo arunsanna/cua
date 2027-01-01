@@ -14,7 +14,7 @@ use super::{
     guarded::{run_guarded_with_snapshot, run_input},
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
     px_frame,
-    refuse::{bad_argument, needs_window},
+    refuse::{bad_argument, needs_window, refuse_unproven_panel, KEYBOARD_INPUT},
     text::is_chromium_identity,
     timing::Steps,
     Native,
@@ -390,6 +390,7 @@ impl Native {
             None
         };
         let Some((at, bounds)) = aimed else {
+            refuse_unproven_panel(KEYBOARD_INPUT, pid, aim.window).await?;
             return Ok(Route::Keys);
         };
         if !foreground {

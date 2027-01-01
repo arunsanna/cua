@@ -156,12 +156,16 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
             windows: ax_window_count,
             error: ax_windows_error.map(|code| (code, ax_error_name(code))),
             seen,
+            // The foreground click makes the same test. A failed read leaves
+            // the panel unproven there.
+            dialog: ax_windows_error.is_none() && window.seen.is_visible_modal_panel_of(pid),
         },
         // It closed as the walk began; the read after the walk says so.
         _ => TreeScope::Unresolved {
             windows: 0,
             error: None,
             seen,
+            dialog: false,
         },
     };
     let page_empty = web_area::page_is_empty(&tree, walk.query.as_deref());
