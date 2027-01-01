@@ -1,5 +1,7 @@
 from pathlib import Path
 import os
+import plistlib
+import re
 import subprocess
 
 import pytest
@@ -240,6 +242,22 @@ def test_unix_local_installer_uses_separate_paths_and_autostart() -> None:
     script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
 
     assert "stop_cua_driver_daemons" not in script
+
+
+def test_macos_local_launchagent_invokes_bundle_executable() -> None:
+    """LaunchAgent must exec the in-bundle binary so macOS resolves CFBundleIdentifier."""
+    script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
+
+    assert 'BIN_TARGET="$APP_DEST/Contents/MacOS/cua-driver-local"' in script
+    match = re.search(
+        r'cat >"\$PLIST_PATH" <<EOF\n(.*?)\nEOF',
+        script,
+        re.DOTALL,
+    )
+    assert match is not None, "macOS LaunchAgent plist heredoc not found"
+    plist = plistlib.loads(match.group(1).encode("utf-8"))
+    assert plist["Label"] == "com.trycua.cua-driver-local"
+    assert plist["ProgramArguments"] == ["$BIN_TARGET", "serve"]
 
 
 def test_sign_local_bundle_signs_nested_binaries_before_outer_app(tmp_path: Path) -> None:
