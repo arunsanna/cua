@@ -8,6 +8,7 @@
 //! runs on every host.
 
 use anyhow::{anyhow, bail, Result};
+use cua_driver_core::pacing::DEFAULT_KEY_GAP;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -22,9 +23,6 @@ pub(crate) const WARM_UP_X_KEYCODE: u8 = 248;
 
 /// Unicode keysyms are the codepoint with this bit set (X11 keysym encoding).
 const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000;
-
-/// Base hold and inter-key delay used when paced typing is active.
-pub(crate) const KEY_DELAY_MS: u64 = 10;
 
 /// Minimum time to wait after a batched `ChangeKeyboardMapping` before sending
 /// the first key of that batch. `_NET_WM_PING` only proves the target client's
@@ -108,6 +106,21 @@ pub(crate) fn keysym_for_char(ch: char) -> u32 {
         '\t' => 0xff09,
         c if (c as u32) < 0x100 => c as u32,
         c => UNICODE_KEYSYM_BASE | c as u32,
+    }
+}
+
+/// Refuse `text` if it holds a control character other than a line ending or a
+/// tab, as the Wayland routes do. No keysym types one: U+0000 would even become
+/// `NoSymbol`, which matches the first unused key and types nothing.
+fn refuse_control_characters(text: &str) -> Result<()> {
+    let untypable = |c: &char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    match text.chars().find(untypable) {
+        Some(c) => bail!(
+            "typed 0 of {} characters: control character U+{:04X} cannot be typed",
+            text.chars().count(),
+            u32::from(c)
+        ),
+        None => Ok(()),
     }
 }
 
@@ -271,8 +284,10 @@ pub(crate) fn group_restore_runs(mut entries: Vec<(u8, u8, Vec<u32>)>) -> Vec<Ke
 /// within the available spare keycodes of `(per, keysyms)`.
 ///
 /// Fails before emitting any batch if `text` contains a character missing from
-/// columns 0 and 1 while no spare keycode exists (or `per == 0`).
+/// columns 0 and 1 while no spare keycode exists (or `per == 0`), or a control
+/// character that no key types.
 pub(crate) fn plan_text_batches(text: &str, per: u8, keysyms: &[u32]) -> Result<Vec<PlannedBatch>> {
+    refuse_control_characters(text)?;
     let total = text.chars().count();
     let per_usize = usize::from(per);
     let spares = available_spare_keycodes(per, keysyms);
@@ -367,6 +382,8 @@ pub(crate) fn plan_text_batches(text: &str, per: u8, keysyms: &[u32]) -> Result<
 /// with `typed 0 of N characters: the text needs K spare keycodes` if the text
 /// does not fit.
 pub(crate) fn plan_single_batch(text: &str, per: u8, keysyms: &[u32]) -> Result<PlannedBatch> {
+    // Before the count below, which would blame missing spare keycodes.
+    refuse_control_characters(text)?;
     let total = text.chars().count();
     let needed = missing_keysym_count(text, per, keysyms);
     let spares = available_spare_keycodes(per, keysyms).len();
@@ -428,10 +445,10 @@ where
 
 /// Effective inter-key delay in milliseconds for a batch. When the batch
 /// contains any non-ASCII or borrowed-keycode character, every key in the batch
-/// (including adjacent ASCII keys) is paced to at least [`KEY_DELAY_MS`].
+/// (including adjacent ASCII keys) is paced to at least [`DEFAULT_KEY_GAP`].
 pub(crate) fn effective_delay_ms(requested_delay_ms: u64, has_extended: bool) -> u64 {
     if has_extended {
-        requested_delay_ms.max(KEY_DELAY_MS)
+        requested_delay_ms.max(DEFAULT_KEY_GAP.as_millis() as u64)
     } else {
         requested_delay_ms
     }
@@ -754,7 +771,10 @@ mod tests {
         assert!(batches[0].bindings.is_empty());
         assert!(batches[0].keys.iter().all(|k| !k.flush_before));
         assert_eq!(effective_delay_ms(0, false), 0);
-        assert_eq!(effective_delay_ms(0, true), KEY_DELAY_MS);
+        assert_eq!(
+            effective_delay_ms(0, true),
+            DEFAULT_KEY_GAP.as_millis() as u64
+        );
         assert_eq!(effective_delay_ms(40, true), 40);
         assert_eq!(x11_text_pacing("aAz 123\n"), Duration::ZERO);
     }
@@ -818,6 +838,29 @@ mod tests {
             err.to_string().contains("empty keyboard mapping"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn control_characters_are_refused_before_any_key_is_planned() {
+        // Unused keys hold NoSymbol (0), which is also what U+0000 maps to.
+        let syms = us_snippet_map(2, &[(38, &[b'a' as u32, b'A' as u32])], false);
+        for (text, code) in [
+            ("a\0a", "U+0000"),
+            ("aa\u{8}", "U+0008"),
+            ("\u{1b}aa", "U+001B"),
+            ("a\u{7f}a", "U+007F"),
+            ("a\u{85}a", "U+0085"),
+        ] {
+            let expected =
+                format!("typed 0 of 3 characters: control character {code} cannot be typed");
+            let batches = plan_text_batches(text, 2, &syms).unwrap_err();
+            assert_eq!(batches.to_string(), expected, "{text:?}");
+            let single = plan_single_batch(text, 2, &syms).unwrap_err();
+            assert_eq!(single.to_string(), expected, "{text:?}");
+        }
+        // Line endings and tabs are the Return and Tab keys.
+        let batch = plan_single_batch("a\n\r\ta", 2, &syms).unwrap();
+        assert_eq!(batch.keys.len(), 5);
     }
 
     #[test]

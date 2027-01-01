@@ -660,6 +660,8 @@ impl HttpIssuer {
             base: base.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
+                // A redirect would carry the token on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             tokens,
@@ -1008,7 +1010,7 @@ impl IssuerClient for HttpIssuer {
         };
         minted.expires_at = t
             .expires_at
-            .or_else(|| t.expires_in.map(|s| now_secs() + s))
+            .or_else(|| t.expires_in.map(|s| now_secs().saturating_add(s)))
             .or_else(|| minted.claims()["exp"].as_u64())
             .unwrap_or_else(|| now_secs() + 15 * 60);
         Ok(minted)

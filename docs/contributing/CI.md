@@ -141,7 +141,7 @@ The gate determines the required sign-off from the pull request's source.
   `apps/cua-spaces-macos/BUNDLED_CUA_VERSION`, with the full file list read. If any check fails or errors,
   it needs the `local-ci` status like any other branch.
 - **The automated benchmark image catalog pull request**: after `cd-bench-images.yml` promotes an `osworld`
-  or `web` benchmark image, it opens a pull request from `chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7>`
+  or `web` benchmark image, it opens or updates a rolling pull request from `images/bench-(osworld|web)-catalog`
   that updates that benchmark's lockfile and catalog references. Its sign-off is likewise a successful
   `CI: Quick` run only when `.github/scripts/ci_gate_bench_image_catalog.py`, read from the base commit,
   confirms every point: the release App (`cua-release-bot[bot]`) opened it from a matching branch of this
@@ -222,7 +222,7 @@ Rules, in order:
    package directories) is affected under rule 4, or a changed file matches its `paths`. This is the
    "affected" model of Nx and Turborepo: name the packages a suite builds, and the package graph adds
    everything they depend on. Narrowing only removes a workflow that rules 6 and 7 required; a shared file
-   still requires it. For example, a change to `cua-spaces-app-core` runs the Rust, web and app lanes that build
+   still requires it. For example, a change to `cua-spaces-app-core` runs the Rust and web lanes that build
    it or its dependents, but not `CI: Test Python` (which builds only `cua-sdk`) or the openkoalabot examples.
 
 Branch protection requires `ci-gate`, `contributor-attribution`, `validate` and
@@ -302,17 +302,17 @@ Any file outside every area below also counts as shared.
 |---|---|---|---|
 | `relay` | `libs/cua-spacesd/crates/cua-relay/**` | 5 (narrowed by hand) | `ci-cua-relay-image`, `ci-cua-spacesd` |
 | `spacesd` | `libs/cua-spacesd/**` | 19 | `cd-image-linux`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2e-cua-sdk` |
-| `driver-rust` | `libs/cua-driver/rust/**` | 26 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
+| `driver-rust` | `libs/cua-driver/rust/**` | 24 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
 | `driver` | `libs/cua-driver/**`, `libs/cua-driver-bench/**` | 33 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
-| `cua` | `libs/cua/**`, `tests/e2e/**` | 44 | `cd-image-linux`, `ci-check-docs`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-cua-spaces-web`, `ci-cua-spaces`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2b-bindings`, `e2e-cua-sdk` |
+| `cua` | `libs/cua/**`, `tests/e2e/**` | 43 | `cd-image-linux`, `ci-check-docs`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-cua-spaces-web`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2b-bindings`, `e2e-cua-sdk` |
 | `images` | `libs/images/**`, `scripts/images/**` | 19 | `cd-image-linux`, `ci-check-docs`, `ci-cua-spaces-macos`, `ci-cua-spacesd`, `e2e-cua-sdk` |
 | `spaces-web` | `apps/cua-spaces-web/**`, `apps/cua-spaces-desktop/**` | 7 | `ci-cua-spaces-macos`, `ci-cua-spaces-web` |
-| `spaces-app` | `apps/cua-spaces/**` | 7 | `ci-cua-spaces-web`, `ci-cua-spaces` |
+| `spaces-app` | `apps/cua-spaces/**` | 6 | `ci-cua-spaces-web` |
 | `spaces-macos` | `apps/cua-spaces-macos/**`, `libs/spaces-app-swift/**`, `libs/spaces-notch-swift/**` | 8 | `ci-cua-spaces-macos`, `ci-cua-spaces-web` |
-| `python` | `libs/python/**`, `libs/cua-bench/**`, `libs/cua-bench-rl/**`, `libs/cua-s1/**` | 24 | `ci-check-docs`, `ci-cua-sdk`, `ci-test-python`, `e2e-cua-sdk` |
-| `typescript` | `libs/typescript/**`, `libs/cuabot/**` | 9 | none of the slow jobs |
+| `python` | `libs/python/**`, `libs/cua-bench/**` | 13 | `ci-check-docs`, `ci-cua-sdk`, `ci-test-python`, `e2e-cua-sdk` |
+| `typescript` | `libs/typescript/**` | 9 | none of the slow jobs |
 | `lume` | `libs/lume/**`, `libs/lumier/**`, `libs/spaces-sdk-swift/**` | 11 | `ci-check-docs`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-swift-lume` |
-| `containers` | `libs/kasm/**`, `libs/qemu-docker/**`, `libs/xfce/**`, `libs/xfce-cua/**` | 11 | none of the slow jobs |
+| `containers` | `libs/qemu-docker/**` | 11 | none of the slow jobs |
 | `docs` | `docs/**`, `skills/**`, `scripts/docs-generators/**` | 17 | `ci-check-docs`, `e2e-cua-sdk` |
 | `compat` | `tests/compat/**` | 11 | none of the slow jobs |
 | `installers` | `scripts/install/**` | 6 | none of the slow jobs |
@@ -332,11 +332,8 @@ is a `.github/**` change, so it waits for every workflow, and it takes effect on
 
 ## Heavy bundles run after merge
 
-The installer bundles take 55 to 100 minutes, so a pull request does not wait for them:
+The macOS app bundle is slow to build, so most pull requests do not wait for it:
 
-- `CI: Cua Spaces` `bundle` (Tauri: Windows NSIS and MSI, macOS DMG, Linux deb and AppImage) builds on every push to
-  `main` that touches the app or `libs/cua`. A pull request builds it only when it changes a packaging path and
-  carries the `ci:full` label.
 - `CI: Cua Spaces for macOS (SwiftUI)` `SwiftUI app (bundle, launch check, XCUITest)` runs on every push to `main`
   and on a manual run. A pull request runs it only when it changes a packaging path: `apps/cua-spaces-macos`
   `scripts/`, `Support/`, `UITests/`, `project.yml`, the Swift package manifests, the pinned driver files, the

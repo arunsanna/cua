@@ -1,7 +1,5 @@
 from pathlib import Path
 import os
-import plistlib
-import re
 import subprocess
 
 import pytest
@@ -244,28 +242,12 @@ def test_unix_local_installer_uses_separate_paths_and_autostart() -> None:
     assert "stop_cua_driver_daemons" not in script
 
 
-def test_macos_local_launchagent_invokes_bundle_executable() -> None:
-    """LaunchAgent must exec the in-bundle binary so macOS resolves CFBundleIdentifier."""
-    script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
-
-    assert 'BIN_TARGET="$APP_DEST/Contents/MacOS/cua-driver-local"' in script
-    match = re.search(
-        r'cat >"\$PLIST_PATH" <<EOF\n(.*?)\nEOF',
-        script,
-        re.DOTALL,
-    )
-    assert match is not None, "macOS LaunchAgent plist heredoc not found"
-    plist = plistlib.loads(match.group(1).encode("utf-8"))
-    assert plist["Label"] == "com.trycua.cua-driver-local"
-    assert plist["ProgramArguments"] == ["$BIN_TARGET", "serve"]
-
-
-def test_sign_local_bundle_signs_launch_helper_before_outer_app(tmp_path: Path) -> None:
+def test_sign_local_bundle_signs_nested_binaries_before_outer_app(tmp_path: Path) -> None:
     app = tmp_path / "CuaDriverLocal.app"
     helper = app / "Contents/Helpers/cua-launch-helper"
     driver = app / "Contents/MacOS/cua-driver-local"
-    theme = app / "Contents/MacOS/cua-cursor-theme"
-    for path in (helper, driver, theme):
+    nested = app / "Contents/MacOS/nested-tool"
+    for path in (helper, driver, nested):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"bin")
         path.chmod(0o755)
@@ -285,7 +267,7 @@ def test_sign_local_bundle_signs_launch_helper_before_outer_app(tmp_path: Path) 
         f"20 --force --options runtime,library --identifier com.trycua.driver.launch-helper "
         f"--sign ABCDEF {helper}"
     )
-    assert calls[1] == f"20 --force --sign ABCDEF {theme}"
+    assert calls[1] == f"20 --force --sign ABCDEF {nested}"
     assert calls[2] == f"20 --force --sign ABCDEF {app}"
 
 

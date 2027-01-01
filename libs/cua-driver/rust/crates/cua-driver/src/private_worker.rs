@@ -121,7 +121,7 @@ async fn run_async(
     // A host app owns this runtime even without `--embedded`, so screencapture
     // takes the embedded default (off unless the host allows it; #5938).
     #[cfg(target_os = "macos")]
-    platform_macos::capture::treat_as_host_owned();
+    cua_driver_core::treat_as_host_owned();
     let driver = match CuaDriver::try_create_configured_for_host(
         initialization.configured_driver,
         DriverHostOptions {
@@ -257,11 +257,7 @@ async fn handle_request(
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
             let invocation = if let Some(handle) = request.session_handle.as_deref() {
                 match sessions.get(handle) {
-                    Some(session) => {
-                        session
-                            .call_tool(name.to_owned(), arguments.to_string())
-                            .await
-                    }
+                    Some(session) => session.call_tool_json(name, arguments).await,
                     None => {
                         return ChannelResponse::error(
                             request_id,
@@ -273,12 +269,15 @@ async fn handle_request(
                     }
                 }
             } else {
-                driver.call_tool_from_trusted_adapter(name, arguments).await
+                driver
+                    .call_tool_json_on_transport(name, arguments, None)
+                    .await
             };
             invocation
                 .map_err(|error| error.to_string())
-                .and_then(|result| {
-                    serde_json::from_str(&result.raw_json).map_err(|error| error.to_string())
+                .and_then(|reply| {
+                    cua_driver_core::mcp_result::readable_by_client(reply)
+                        .map_err(|error| error.to_string())
                 })
         }
         "bind_session" => {

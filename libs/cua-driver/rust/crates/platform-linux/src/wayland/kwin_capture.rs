@@ -28,6 +28,8 @@ use crate::x11::WindowInfo;
 
 const KWIN: &str = "org.kde.KWin";
 const SCREENSHOT: &str = "org.kde.KWin.ScreenShot2";
+/// The ScreenShot2 version that added `hide-caller-windows`: KWin 6.6.1. KWin declares it unsigned.
+const HIDE_CALLER_WINDOWS_VERSION: u32 = 5;
 const TIMEOUT: Duration = Duration::from_secs(5);
 type Properties = HashMap<String, OwnedValue>;
 
@@ -826,6 +828,32 @@ pub(super) fn capture_workspace() -> anyhow::Result<RgbaFrame> {
     })
 }
 
+/// Whether KWin leaves the windows of the process that asks out of
+/// [`capture_workspace`], as it does since KWin 6.6.1.
+pub(super) fn hides_caller_windows() -> bool {
+    run(async move {
+        let connection = zbus::Connection::session().await?;
+        let owner = owner(&connection).await?;
+        hides_caller_windows_on(&connection, &owner).await
+    })
+    .inspect_err(|error| tracing::debug!("KWin's ScreenShot2 version is unknown: {error:#}"))
+    .unwrap_or(false)
+}
+
+async fn hides_caller_windows_on(
+    connection: &zbus::Connection,
+    owner: &str,
+) -> anyhow::Result<bool> {
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
+        .destination(owner)?
+        .path("/org/kde/KWin/ScreenShot2")?
+        .interface(SCREENSHOT)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    Ok(proxy.get_property::<u32>("Version").await? >= HIDE_CALLER_WINDOWS_VERSION)
+}
+
 async fn workspace_image(connection: &zbus::Connection, owner: &str) -> anyhow::Result<RgbaFrame> {
     let (result, mut reader) = request_image(
         connection,
@@ -833,6 +861,8 @@ async fn workspace_image(connection: &zbus::Connection, owner: &str) -> anyhow::
         None,
         [
             ("include-cursor", false.into()),
+            // Keeps the agent cursor out. An older KWin ignores it.
+            ("hide-caller-windows", true.into()),
             // The action frame is logical. Asking for it here avoids encoding
             // a full-size image only to decode and shrink it afterwards.
             ("native-resolution", false.into()),
@@ -921,7 +951,8 @@ fn decode(
     Ok(RgbaFrame {
         width,
         height,
-        rgba,
+        format: Default::default(),
+        pixels: rgba,
     })
 }
 
@@ -952,17 +983,18 @@ mod tests {
         let frame = RgbaFrame {
             width: 1000,
             height: 900,
-            rgba: vec![127; 1000 * 900 * 4],
+            format: Default::default(),
+            pixels: vec![127; 1000 * 900 * 4],
         };
         let fit = |frame, size| {
             super::super::geometry::fit_window(frame, size, image::imageops::FilterType::Lanczos3)
         };
         let scaled = fit(frame.clone(), (800, 720)).unwrap();
         assert_eq!((scaled.width, scaled.height), (800, 720));
-        assert_eq!(scaled.rgba.len(), 800 * 720 * 4);
+        assert_eq!(scaled.pixels.len(), 800 * 720 * 4);
         assert!(fit(frame.clone(), (0, 0)).is_err());
-        let buffer = frame.rgba.as_ptr();
-        assert_eq!(fit(frame, (1000, 900)).unwrap().rgba.as_ptr(), buffer);
+        let buffer = frame.pixels.as_ptr();
+        assert_eq!(fit(frame, (1000, 900)).unwrap().pixels.as_ptr(), buffer);
     }
 
     #[test]
@@ -1142,11 +1174,17 @@ mod tests {
     /// and records the options it was asked for.
     struct FakeScreenShot2 {
         kind: &'static str,
+        version: u32,
         asked: std::sync::Arc<Mutex<Option<Properties>>>,
     }
 
     #[zbus::interface(name = "org.kde.KWin.ScreenShot2")]
     impl FakeScreenShot2 {
+        #[zbus(property)]
+        fn version(&self) -> u32 {
+            self.version
+        }
+
         async fn capture_workspace(
             &self,
             options: Properties,
@@ -1180,9 +1218,13 @@ mod tests {
         }
     }
 
-    /// `workspace_image` against a fake KWin on a private bus, or None (skip)
-    /// when `dbus-daemon` is not installed.
-    fn workspace_from_fake(kind: &'static str) -> Option<(anyhow::Result<RgbaFrame>, Properties)> {
+    /// `workspace_image` against a fake KWin on a private bus with what
+    /// `hides_caller_windows` makes of its version, or None (skip) when
+    /// `dbus-daemon` is not installed.
+    fn workspace_from_fake(
+        kind: &'static str,
+        version: u32,
+    ) -> Option<(anyhow::Result<(RgbaFrame, bool)>, Properties)> {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("bus.conf");
         std::fs::write(
@@ -1218,6 +1260,7 @@ mod tests {
         let asked = std::sync::Arc::new(Mutex::new(None));
         let fake = FakeScreenShot2 {
             kind,
+            version,
             asked: asked.clone(),
         };
         let exchange = async {
@@ -1230,7 +1273,8 @@ mod tests {
             let client = zbus::connection::Builder::address(address.trim())?
                 .build()
                 .await?;
-            workspace_image(&client, &owner).await
+            let frame = workspace_image(&client, &owner).await?;
+            Ok((frame, hides_caller_windows_on(&client, &owner).await?))
         };
         let result = tokio::runtime::Runtime::new()
             .unwrap()
@@ -1243,14 +1287,16 @@ mod tests {
 
     #[test]
     fn the_workspace_is_asked_for_in_logical_pixels_without_the_cursor_and_decoded() {
-        let Some((frame, asked)) = workspace_from_fake("raw") else {
+        let Some((captured, asked)) = workspace_from_fake("raw", 5) else {
             return;
         };
         let flag = |name: &str| asked.get(name).and_then(|value| bool::try_from(value).ok());
         assert_eq!(flag("native-resolution"), Some(false));
         assert_eq!(flag("include-cursor"), Some(false));
-        let frame = frame.unwrap();
-        let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba).unwrap();
+        assert_eq!(flag("hide-caller-windows"), Some(true));
+        let (frame, hides_caller_windows) = captured.unwrap();
+        assert!(hides_caller_windows);
+        let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
         let pixels: Vec<[u8; 4]> = image.pixels().map(|pixel| pixel.0).collect();
         assert_eq!(
@@ -1267,8 +1313,17 @@ mod tests {
     }
 
     #[test]
+    fn a_kwin_before_6_6_1_keeps_the_callers_windows_in_the_workspace() {
+        let Some((captured, _)) = workspace_from_fake("raw", 4) else {
+            return;
+        };
+        let (_, hides_caller_windows) = captured.unwrap();
+        assert!(!hides_caller_windows);
+    }
+
+    #[test]
     fn a_workspace_reply_that_is_not_raw_pixels_is_an_error() {
-        let Some((frame, _)) = workspace_from_fake("png") else {
+        let Some((frame, _)) = workspace_from_fake("png", 5) else {
             return;
         };
         assert_eq!(
@@ -1561,10 +1616,10 @@ mod tests {
             let data = [pixel.as_slice(), &[99; 4], pixel.as_slice(), &[99; 4]].concat();
             let frame = decode(1, 2, 8, format, data).unwrap();
             assert_eq!((frame.width, frame.height), (1, 2));
-            assert_eq!(frame.rgba, expected.repeat(2));
+            assert_eq!(frame.pixels, expected.repeat(2));
         }
         let transparent = decode(1, 1, 4, 6, vec![0; 4]).unwrap();
-        assert_eq!(transparent.rgba, [0; 4]);
+        assert_eq!(transparent.pixels, [0; 4]);
         for (args, error) in [
             ((0, 1, 4, 6), "KWin screenshot dimensions out of range"),
             ((1, 0, 4, 6), "KWin screenshot dimensions out of range"),

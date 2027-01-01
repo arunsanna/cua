@@ -72,9 +72,8 @@ Start locally with **Cua Driver**, then scale the same MCP workflow to **Dedicat
 - **Cua Spaces:** [Run the free desktop app on computers you own](https://cua.ai/spaces) ([quickstart](https://cua.ai/docs/spaces/quickstart)).
 - **Cua Bench:** [Create and verify a simulated task](https://cua.ai/docs/cua-bench/quickstart).
 - **Cua SDK and CLI:** [Install `cua` and create a local sandbox](#cua-sdk-and-cli).
-- **CUA-S1:** [Explore small, specialized models for computer-use decisions](#cua-s1).
 
-Bring your own agent and model, or explore CUA-S1 for specialized decisions. Cua provides the computer and automation tools. [Computer-Use 2.0](https://cua.ai/docs/cua-driver/concepts/how-cua-driver-works) describes an agent moving between code, APIs, and graphical interfaces within the same task.
+Bring your own agent and model. Cua provides the computer and automation tools. [Computer-Use 2.0](https://cua.ai/docs/cua-driver/concepts/how-cua-driver-works) describes an agent moving between code, APIs, and graphical interfaces within the same task.
 
 ---
 
@@ -218,20 +217,6 @@ async with Sandbox.ephemeral(Image.linux(), local=True) as sb:
 
 ---
 
-## CUA-S1
-
-CUA-S1 is our family of small, specialized System 1 models for computer use. We use "System 1" as an engineering analogy for fast, bounded decisions, such as choosing which value belongs in a field or whether to leave an element alone. It is not a strict classification of model architectures or a replacement for a general-purpose agent's planning and reasoning.
-
-The first research profile focuses on forms: scoring decisions from structured interface elements and document values rather than generating a response token by token. Application code orders the actions, and the optional Cua Driver integration handles execution with explicit action boundaries.
-
-The project includes Python model code, synthetic-data generation, training, and evaluation. The GitHub component is an early, source-only research release; model weights are hosted separately on Hugging Face. The source is MIT-licensed. Check each model and dataset card for its scope, limitations, and artifact-specific license.
-
-**[Explore CUA-S1](libs/cua-s1)** | **[Model card](libs/cua-s1/MODEL_CARD.md)** | **[Safety and deployment guidance](libs/cua-s1/SECURITY.md)**
-
-**CUA-S1-FORMS on Hugging Face:** **[Model weights](https://huggingface.co/cua-ai/cua-s1-forms)** | **[Dataset](https://huggingface.co/datasets/cua-ai/cua-s1-forms)**
-
----
-
 ## Cua Bench
 
 Build computer-use tasks, evaluate agents, and export trajectories for training. Start with a simulated task that requires no VM, Docker, or model API key.
@@ -271,7 +256,7 @@ Cua no longer maintains these. They will not receive updates or fixes, their CI/
 
 | Package                                                  | Registry | Use instead                                                                                                                                      |
 | -------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [cuabot](libs/cuabot/README.md)                          | npm      | **Do not run it:** it has known security issues. Stop it and uninstall it ([how](libs/cuabot/README.md)), then use Cua Driver or the `cua` CLI. |
+| `cuabot`                                                 | npm, Docker Hub | **Do not run it:** it has known security issues and its source has been removed. Stop it and uninstall it ([how](https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended#cuabot)), then use Cua Driver or the `cua` CLI. |
 | `cua-computer`                                           | PyPI     | The [`cua` SDK](#cua-sdk-and-cli) for sandboxes, [Cua Driver](#cua-driver) for the computer you are on                                           |
 | `cua-computer-server`                                    | PyPI     | Images that ship [cua-spacesd](libs/cua-spacesd/README.md), or [Cua Driver](#cua-driver)                                                         |
 | `cua-agent`                                              | PyPI     | A coding agent with the [Cua Driver MCP](https://cua.ai/docs/cua-driver/guides/connect-your-agent), or `sandbox.agents()` in the `cua` SDK       |
@@ -281,7 +266,7 @@ Cua no longer maintains these. They will not receive updates or fixes, their CI/
 | [cua-sandbox-apps](libs/python/cua-sandbox-apps/README.md) | PyPI | The [`cua` SDK](#cua-sdk-and-cli) |
 | [@trycua/core](libs/typescript/core/README.md), `@trycua/playground` | npm | [`@trycua/cua`](libs/cua/typescript/README.md) |
 | [lumier](libs/lumier/README.md) | Docker Hub | [Lume](https://cua.ai/docs/lume/reference/cli), or a sandbox from the [`cua` SDK](#cua-sdk-and-cli) |
-| [xfce](libs/xfce/README.md), [xfce-cua](libs/xfce-cua/README.md), [kasm](libs/kasm/README.md), [qemu-docker](libs/qemu-docker/README.md) images | Docker Hub | The images in [libs/images](libs/images/README.md) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](#cua-sdk-and-cli) |
+| `cua-xfce`, `xfce-cua` and `cua-ubuntu` (Kasm) images (sources removed), [qemu-docker](libs/qemu-docker/README.md) images | Docker Hub | The images in [libs/images](libs/images/README.md) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](#cua-sdk-and-cli) |
 
 ---
 
@@ -323,7 +308,6 @@ Offering Spaces, or Cua Driver Bench, as a hosted or managed service? See [COMME
 
 Third-party components have their own licenses:
 
-- [Kasm](libs/kasm/LICENSE) (MIT)
 - [`cua-som`](libs/python/som) is an optional package licensed under
   AGPL-3.0-or-later. Its Ultralytics dependency retains its own license; inspect
   the resolved dependency version and its notices before redistribution.

@@ -6,12 +6,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use cua_driver_contract::{
-    ParseVisualRegionsInput, ParseVisualRegionsOutput, ToolInput, VisualActionCoordinateSpace,
+    ParseVisualRegionsInput, ParseVisualRegionsOutput, VisualActionCoordinateSpace,
     VisualCaptureProvenance, VisualCaptureSource, VisualParseError, VisualParseErrorCode,
     VisualParseTiming, VisualParserMetadata, VisualRegion, VisualRegionBounds, VisualRegionKind,
     VisualScreenshotReference, VISUAL_REGIONS_SCHEMA,
@@ -21,106 +20,27 @@ use crate::capture_registry::{CaptureLookupError, PerceptionCapture};
 use crate::capture_runtime::{CaptureBinding, CaptureService, CaptureTarget};
 use crate::perception_client::{error, PerceptionCancellation, PerceptionClientHandle};
 use crate::protocol::ToolResult;
-use crate::tool::{Tool, ToolDef, ToolRegistry};
-use crate::tool_args::parse_typed_projection;
 
 pub type CaptureBindingResolver =
     Arc<dyn Fn(&Value) -> Result<CaptureBinding, VisualParseError> + Send + Sync + 'static>;
 
-pub fn register_perception_tool(
-    registry: &mut ToolRegistry,
-    client: impl Into<PerceptionClientHandle>,
-    resolve_binding: CaptureBindingResolver,
-) {
-    let client = client.into();
-    let shutdown_client = client.clone();
-    registry.retain_hook(crate::session::register_scoped_session_end_hook(
-        move |_| shutdown_client.shutdown_now(),
-    ));
-    registry.register(Box::new(ParseVisualRegionsTool::new(
-        registry.capture_service(),
-        client,
-        resolve_binding,
-    )));
+pub(crate) struct Perception {
+    pub client: PerceptionClientHandle,
 }
-
-struct ParseVisualRegionsTool {
-    def: ToolDef,
-    captures: Arc<CaptureService>,
-    /// Resolved per request so extension install, update, and removal take
-    /// effect on a running Driver.
-    client: PerceptionClientHandle,
-    resolve_binding: CaptureBindingResolver,
-}
-
-impl ParseVisualRegionsTool {
-    fn new(
-        captures: Arc<CaptureService>,
-        client: impl Into<PerceptionClientHandle>,
-        resolve_binding: CaptureBindingResolver,
-    ) -> Self {
-        let contract = cua_driver_contract::tool_contract(ParseVisualRegionsInput::TOOL_NAME)
-            .expect("parse_visual_regions has a canonical contract");
-        Self {
-            def: ToolDef::from_contract(&contract),
-            captures,
-            client: client.into(),
-            resolve_binding,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for ParseVisualRegionsTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn list_description_note(&self) -> Option<String> {
+impl Perception {
+    pub(crate) async fn list_description_note(&self) -> Option<String> {
         // `current` re-verifies off the async executor only when the install
         // fingerprint changed, so listing stays cheap and an install shows up
         // on the next list without a restart.
         (!self.client.current().await.is_available()).then(|| NOT_INSTALLED_LIST_NOTE.to_owned())
     }
 
-    async fn protected_resource_scope(
+    pub(crate) async fn invoke(
         &self,
-        _adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
-        let binding = (self.resolve_binding)(args).map_err(|error| error.message)?;
-        let capture_id = args
-            .get("capture_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "capture_id is required".to_owned())?;
-        let capture_id = self
-            .captures
-            .parse_capture_id(capture_id)
-            .map_err(|error| error.to_string())?;
-        let capture = self
-            .captures
-            .read_for_perception(capture_id, &binding)
-            .map_err(|error| error.to_string())?;
-        Ok(Some(match capture.target() {
-            CaptureTarget::Window { pid, window_id } => {
-                json!({"pid": pid, "window_id": window_id, "capture_id": capture.id().to_string()})
-            }
-            CaptureTarget::PrimaryDesktop => {
-                json!({"display": "primary", "capture_id": capture.id().to_string()})
-            }
-        }))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let binding = match (self.resolve_binding)(&args) {
-            Ok(binding) => binding,
-            Err(error) => return tool_error(error),
-        };
-        let mut input: ParseVisualRegionsInput = match parse_typed_projection(&self.def.name, &args)
-        {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
+        captures: &CaptureService,
+        binding: CaptureBinding,
+        mut input: ParseVisualRegionsInput,
+    ) -> ToolResult {
         if let Err(cause) = input.validate() {
             return tool_error(error(
                 VisualParseErrorCode::ArtifactInvalid,
@@ -129,7 +49,7 @@ impl Tool for ParseVisualRegionsTool {
                 Some(cause.to_string()),
             ));
         }
-        let capture_id = match self.captures.parse_capture_id(&input.capture_id) {
+        let capture_id = match captures.parse_capture_id(&input.capture_id) {
             Ok(id) => id,
             Err(cause) => {
                 return tool_error(error(
@@ -141,7 +61,7 @@ impl Tool for ParseVisualRegionsTool {
             }
         };
         input.capture_id = capture_id.to_string();
-        let capture = match self.captures.read_for_perception(capture_id, &binding) {
+        let capture = match captures.read_for_perception(capture_id, &binding) {
             Ok(capture) => capture,
             Err(cause) => return tool_error(map_capture_error(cause)),
         };
@@ -426,8 +346,12 @@ fn capture_provenance(
             pid: *pid,
             window_id: *window_id,
         },
-        CaptureTarget::PrimaryDesktop => VisualCaptureSource::PrimaryDesktop {
-            display_id: "primary".into(),
+        CaptureTarget::BrowserTab { target_id, tab_id } => VisualCaptureSource::BrowserTab {
+            target_id: target_id.clone(),
+            tab_id: tab_id.clone(),
+        },
+        CaptureTarget::Desktop { display_id, .. } => VisualCaptureSource::PrimaryDesktop {
+            display_id: display_id.clone(),
         },
     };
     let [m11, m12, m21, m22, tx, ty] = capture.screenshot_to_action().coefficients();
@@ -632,6 +556,37 @@ fn tool_error(error: VisualParseError) -> ToolResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::wire::Wire;
+    use serde_json::json;
+    struct Fixture(Arc<CaptureService>, Perception, CaptureBindingResolver);
+    impl Fixture {
+        fn new(
+            captures: Arc<CaptureService>,
+            client: impl Into<PerceptionClientHandle>,
+            resolver: CaptureBindingResolver,
+        ) -> Self {
+            Self(
+                captures,
+                Perception {
+                    client: client.into(),
+                },
+                resolver,
+            )
+        }
+        async fn invoke(&self, args: Value) -> ToolResult {
+            let binding = match (self.2)(&args) {
+                Ok(b) => b,
+                Err(e) => return tool_error(e),
+            };
+            let input =
+                match crate::tool_args::parse_typed_projection("parse_visual_regions", &args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+            self.1.invoke(&self.0, binding, input).await
+        }
+    }
+
     use super::*;
     use crate::capture_registry::{CaptureRegistryConfig, MonotonicClock};
     use crate::capture_runtime::{
@@ -639,9 +594,7 @@ mod tests {
         ScreenshotToActionTransform,
     };
     use crate::image_utils::encode_rgba_to_png;
-    use crate::perception_client::{
-        PerceptionClient, PerceptionClientResolver, ResolutionDeferred,
-    };
+    use crate::perception_client::{PerceptionClient, PerceptionClientResolver};
     use sha2::Digest as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -660,7 +613,7 @@ mod tests {
         let id = service
             .publish(CapturePublication {
                 png_bytes: png,
-                target: CaptureTarget::PrimaryDesktop,
+                target: CaptureTarget::desktop("primary", (0, 0)),
                 encoded_dimensions: EncodedScreenshotDimensions::new(1, 1).unwrap(),
                 native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
                 screenshot_to_action: ScreenshotToActionTransform::identity(),
@@ -728,7 +681,7 @@ mod tests {
     async fn absent_extension_returns_stable_not_installed_error() {
         let service = Arc::new(CaptureService::default());
         let (capture_id, binding) = capture(&service);
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClient::unavailable(),
             Arc::new(move |_| Ok(binding.clone())),
@@ -749,7 +702,7 @@ mod tests {
         let service = Arc::new(CaptureService::default());
         let (capture_id, _) = capture(&service);
         let resolve_service = service.clone();
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClient::unavailable(),
             Arc::new(move |args| {
@@ -801,7 +754,7 @@ mod tests {
             .unwrap();
 
         let other_binding = service.current_binding("session-b").unwrap();
-        let cross_session = ParseVisualRegionsTool::new(
+        let cross_session = Fixture::new(
             service.clone(),
             missing_worker.clone(),
             Arc::new(move |_| Ok(other_binding.clone())),
@@ -815,7 +768,7 @@ mod tests {
             crate::capture_runtime::CAPTURE_SESSION_HINT
         );
 
-        let malformed = ParseVisualRegionsTool::new(
+        let malformed = Fixture::new(
             service.clone(),
             missing_worker.clone(),
             Arc::new({
@@ -832,7 +785,7 @@ mod tests {
 
         let id = service.parse_capture_id(&capture_id).unwrap();
         service.retire_capture(id, &binding).unwrap();
-        let retired = ParseVisualRegionsTool::new(
+        let retired = Fixture::new(
             service,
             missing_worker,
             Arc::new(move |_| Ok(binding.clone())),
@@ -854,9 +807,9 @@ mod tests {
             let service = service.clone();
             let resolve = resolve.clone();
             async move {
-                let tool = ParseVisualRegionsTool::new(service, client, resolve);
-                let mut registry = ToolRegistry::new();
-                registry.register(Box::new(tool));
+                let tool = Fixture::new(service, client, resolve);
+                let mut registry = Wire::new();
+                registry.register_perception_tool(tool.1.client);
                 registry.tools_list_live().await["tools"][0]["description"]
                     .as_str()
                     .unwrap()
@@ -864,13 +817,13 @@ mod tests {
             }
         };
         {
-            let tool = ParseVisualRegionsTool::new(
+            let tool = Fixture::new(
                 service.clone(),
                 PerceptionClient::unavailable(),
                 resolve.clone(),
             );
-            let mut registry = ToolRegistry::new();
-            registry.register(Box::new(tool));
+            let mut registry = Wire::new();
+            registry.register_perception_tool(tool.1.client);
             let static_description = registry.tools_list()["tools"][0]["description"]
                 .as_str()
                 .unwrap()
@@ -910,15 +863,15 @@ mod tests {
             format!("{:?}", self.installed.lock().unwrap())
         }
 
-        fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
+        fn resolve(&self) -> PerceptionClient {
             self.resolutions.fetch_add(1, Ordering::SeqCst);
-            Ok(match self.installed.lock().unwrap().as_deref() {
+            match self.installed.lock().unwrap().as_deref() {
                 Some(executable) => PerceptionClient::new(
                     crate::perception_client::PerceptionWorkerConfig::new(executable),
                 )
                 .unwrap(),
                 None => PerceptionClient::unavailable(),
-            })
+            }
         }
     }
 
@@ -930,7 +883,7 @@ mod tests {
             installed: std::sync::Mutex::new(None),
             resolutions: AtomicU64::new(0),
         });
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClientHandle::live(resolver.clone()),
             Arc::new(move |_| Ok(binding.clone())),
@@ -972,18 +925,12 @@ mod tests {
     async fn static_listing_and_admission_skip_live_resolver() {
         use crate::server::ToolProvider as _;
 
-        let service = Arc::new(CaptureService::default());
-        let binding = service.current_binding("session-a").unwrap();
         let resolver = Arc::new(SwitchableResolver {
             installed: std::sync::Mutex::new(None),
             resolutions: AtomicU64::new(0),
         });
-        let mut registry = ToolRegistry::new();
-        registry.register(Box::new(ParseVisualRegionsTool::new(
-            service,
-            PerceptionClientHandle::live(resolver.clone()),
-            Arc::new(move |_| Ok(binding.clone())),
-        )));
+        let mut registry = Wire::new();
+        registry.register_perception_tool(PerceptionClientHandle::live(resolver.clone()));
 
         let static_desc = registry.tools_list()["tools"][0]["description"]
             .as_str()
@@ -1004,7 +951,7 @@ mod tests {
         assert_eq!(
             resolver.resolutions.load(Ordering::SeqCst),
             0,
-            "ToolRegistry::admission_inventory must not trigger blocking live resolution"
+            "Wire::admission_inventory must not trigger blocking live resolution"
         );
 
         let live_missing = registry.tools_list_live().await["tools"][0]["description"]
@@ -1044,7 +991,7 @@ mod tests {
         let service = Arc::new(CaptureService::with_clock(config, clock.clone()).unwrap());
         let (capture_id, binding) = capture(&service);
         clock.0.store(10, Ordering::SeqCst);
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service,
             PerceptionClient::new(crate::perception_client::PerceptionWorkerConfig::new(
                 "/definitely/not/a/perception-worker",
@@ -1118,7 +1065,7 @@ else:
         )
         .unwrap();
         let action_binding = binding.clone();
-        let tool = ParseVisualRegionsTool::new(
+        let tool = Fixture::new(
             service.clone(),
             client,
             Arc::new(move |_| Ok(binding.clone())),
@@ -1173,7 +1120,7 @@ else:
             .admit_action(crate::capture_runtime::CaptureActionRequest {
                 capture_id: service.parse_capture_id(&capture_id).unwrap(),
                 binding: action_binding.clone(),
-                target: CaptureTarget::PrimaryDesktop,
+                target: CaptureTarget::desktop("primary", (0, 0)),
                 current_native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
                 screenshot_x: 0.5,
                 screenshot_y: 0.5,
@@ -1186,7 +1133,7 @@ else:
                 .admit_action(crate::capture_runtime::CaptureActionRequest {
                     capture_id: service.parse_capture_id(&capture_id).unwrap(),
                     binding: action_binding,
-                    target: CaptureTarget::PrimaryDesktop,
+                    target: CaptureTarget::desktop("primary", (0, 0)),
                     current_native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
                     screenshot_x: 0.5,
                     screenshot_y: 0.5,

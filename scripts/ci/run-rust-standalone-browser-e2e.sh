@@ -37,7 +37,7 @@ if [[ "${HOST_OS}" == Linux ]]; then
   # Published Linux artifacts include the portal/libei route. Compile the
   # browser matrix with the same feature set so GNOME/KDE setup cannot be
   # misclassified from a default-feature test binary that falls back to wtype.
-  CARGO_DRIVER_FEATURE_ARGS=(--features portal-input)
+  CARGO_DRIVER_FEATURE_ARGS=(--features portal-input,portal-capture)
 fi
 if [[ "${HOST_OS}" == Linux ]] \
     && [[ "${XDG_SESSION_TYPE:-}" == wayland ]] \
@@ -149,6 +149,7 @@ else
     standalone_browser_multi_tab
     standalone_browser_prepare_isolated
     standalone_browser_roundtrip
+    standalone_browser_state_snapshot
     standalone_browser_same_title_tabs
     standalone_browser_window_collision
   )

@@ -8,7 +8,7 @@ use core_graphics::{
     event::{CGEvent, CGEventFlags},
     event_source::CGEventSource,
 };
-use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
+use cua_driver_core::{desktop_state::Dispatch, os::Refusal, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
@@ -36,19 +36,31 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
     key_forwarder_for_pid(pid) == Some(KeyForwarder::ScreenSharing)
 }
 
-/// An app that is an input forwarder rather than a text consumer: it relays
-/// physical virtual-key transitions to a guest and ignores the Unicode string
-/// attached to a synthetic keycode-0 event, so ordinary PID-routed text
-/// arrives as repeated A keys. Keep these special cases explicit so ordinary
-/// PID-routed text input retains its layout-independent Unicode path.
+/// An app that sends physical keycodes on to another system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyForwarder {
     ScreenSharing,
-    /// Xcode's Simulator: every character typed into an iOS app arrived as
-    /// the A key (`abc` became `Aaa`, or `ㅁㅁㅁ` on a Korean guest keyboard).
     IosSimulator,
 }
 
+impl KeyForwarder {
+    /// Background events carry no physical keycodes.
+    pub(crate) fn refusal(self) -> Refusal {
+        let (app, reason) = match self {
+            Self::ScreenSharing => ("Screen Sharing", "SCREEN_SHARING_REQUIRES_FOREGROUND_HID"),
+            Self::IosSimulator => ("the iOS Simulator", "IOS_SIMULATOR_REQUIRES_FOREGROUND_HID"),
+        };
+        Refusal::background(format!(
+            "{app} forwards physical keycodes, which background events do not carry"
+        ))
+        .reason(reason)
+    }
+}
+
+/// The apps that send physical keycodes on to another system. A Unicode string
+/// is attached to a synthetic keycode-0 event, so ordinary PID-routed text
+/// arrives there as repeated A keys: `abc` typed into an iOS app in Xcode's
+/// Simulator became `Aaa`, or `ㅁㅁㅁ` on a Korean guest keyboard.
 fn key_forwarder_for_bundle_id(bundle_id: &str) -> Option<KeyForwarder> {
     match bundle_id {
         SCREEN_SHARING_BUNDLE_ID => Some(KeyForwarder::ScreenSharing),
@@ -191,27 +203,65 @@ pub enum TypingChunk<'a> {
     Text(&'a str),
     /// A control character sent as its real Return/Tab key.
     Control(char),
+    /// A Windows line ending, `\r\n`: two characters for one real Return.
+    CrLf,
+}
+
+impl TypingChunk<'_> {
+    /// How many characters of the typed text this press stands for.
+    fn chars(&self) -> usize {
+        match self {
+            Self::Text(run) => run.chars().count(),
+            Self::Control(_) => 1,
+            Self::CrLf => 2,
+        }
+    }
+
+    /// The down/up pair that types this chunk.
+    fn events(&self, source: &CGEventSource) -> anyhow::Result<(CGEvent, CGEvent)> {
+        match *self {
+            Self::Text(run) => key_events(source, 0, Some(run)),
+            Self::Control(ch) => char_key_events(source, ch),
+            Self::CrLf => char_key_events(source, '\n'),
+        }
+    }
 }
 
 /// Split `text` into the fewest key-event pairs: runs of ordinary characters
 /// of at most [`MAX_UNICODE_UNITS_PER_EVENT`] UTF-16 units (never splitting a
-/// character), with `\n`, `\r` and `\t` kept as their own real key presses.
+/// character), with each line ending and `\t` kept as its own real key press.
 pub fn plan_chunks(text: &str) -> Vec<TypingChunk<'_>> {
+    plan_chunks_within(text, MAX_UNICODE_UNITS_PER_EVENT)
+}
+
+/// [`plan_chunks`] with one character in each chunk.
+fn plan_single_characters(text: &str) -> Vec<TypingChunk<'_>> {
+    plan_chunks_within(text, 1)
+}
+
+/// A character longer than `most_units` gets a chunk of its own.
+fn plan_chunks_within(text: &str, most_units: usize) -> Vec<TypingChunk<'_>> {
     let mut chunks = Vec::new();
     let mut start = 0;
     let mut units = 0;
-    for (i, ch) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
         if control_key_for_char(ch).is_some() {
             if start < i {
                 chunks.push(TypingChunk::Text(&text[start..i]));
             }
-            chunks.push(TypingChunk::Control(ch));
-            start = i + ch.len_utf8();
+            let crlf = ch == '\r' && chars.next_if(|&(_, next)| next == '\n').is_some();
+            chunks.push(if crlf {
+                TypingChunk::CrLf
+            } else {
+                TypingChunk::Control(ch)
+            });
+            start = chars.peek().map_or(text.len(), |&(next, _)| next);
             units = 0;
             continue;
         }
         let n = ch.len_utf16();
-        if units + n > MAX_UNICODE_UNITS_PER_EVENT {
+        if units > 0 && units + n > most_units {
             chunks.push(TypingChunk::Text(&text[start..i]));
             start = i;
             units = 0;
@@ -242,8 +292,8 @@ fn pid_key_press(key_code: u16, flags: CGEventFlags) -> [(u16, bool, CGEventFlag
 /// when `inter_char_delay_ms == 0`.
 ///
 /// Every printable character is carried via `CGEventKeyboardSetUnicodeString`
-/// on key code 0 with zero modifier flags, and `\n`, `\r`, `\t` remain real
-/// Return and Tab keys (see [`char_key_events`]). Using an explicit Unicode
+/// on key code 0 with zero modifier flags, and line endings and `\t` remain
+/// real Return and Tab keys (see [`char_key_events`]). Using an explicit Unicode
 /// string instead of a bare virtual key code keeps active macOS input methods
 /// (such as Pinyin, Japanese, and Korean) from composing or converting ASCII
 /// text, stays independent of the active keyboard layout, and avoids the
@@ -256,12 +306,28 @@ pub fn type_text_while_chars(
     pid: i32,
     text: &str,
     inter_char_delay_ms: u64,
+    may_send: impl FnMut() -> bool,
+) -> anyhow::Result<usize> {
+    send_chunks(
+        pid,
+        plan_single_characters(text),
+        inter_char_delay_ms,
+        may_send,
+    )
+}
+
+/// Press `chunks` in order until `may_send` refuses one. Returns how many
+/// characters of the text they came from were sent.
+fn send_chunks(
+    pid: i32,
+    chunks: Vec<TypingChunk<'_>>,
+    inter_char_delay_ms: u64,
     mut may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
     let source = agent_event_source()?;
     let mut sent = 0;
-    for ch in text.chars() {
-        let (down, up) = char_key_events(&source, ch)?;
+    for chunk in chunks {
+        let (down, up) = chunk.events(&source)?;
         if !send_press(pid, &down, &up, &mut may_send)? {
             return Ok(sent);
         }
@@ -271,7 +337,7 @@ pub fn type_text_while_chars(
             // Additional inter-character delay on top of the internal key gap.
             std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
         }
-        sent += 1;
+        sent += chunk.chars();
     }
     Ok(sent)
 }
@@ -294,31 +360,12 @@ pub fn type_text_while(
     pid: i32,
     text: &str,
     inter_char_delay_ms: u64,
-    mut may_send: impl FnMut() -> bool,
+    may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
     if inter_char_delay_ms > 0 {
         return type_text_while_chars(pid, text, inter_char_delay_ms, may_send);
     }
-    let source = agent_event_source()?;
-    let mut sent = 0;
-    for chunk in plan_chunks(text) {
-        let (down, up, chars) = match chunk {
-            TypingChunk::Text(run) => {
-                let (down, up) = key_events(&source, 0, Some(run))?;
-                (down, up, run.chars().count())
-            }
-            TypingChunk::Control(ch) => {
-                let (down, up) = char_key_events(&source, ch)?;
-                (down, up, 1)
-            }
-        };
-        if !send_press(pid, &down, &up, &mut may_send)? {
-            return Ok(sent);
-        }
-        key_gap_sleep();
-        sent += chars;
-    }
-    Ok(sent)
+    send_chunks(pid, plan_chunks(text), 0, may_send)
 }
 
 /// Press and release one key on the global HID queue.
@@ -469,8 +516,8 @@ pub fn type_text_global(
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
 
     let source = agent_event_source()?;
-    for ch in text.chars() {
-        let (down, up) = char_key_events(&source, ch)?;
+    for chunk in plan_single_characters(text) {
+        let (down, up) = chunk.events(&source)?;
         Dispatch::current().admit()?;
         post_hid_key(&down);
         key_gap_sleep();
@@ -484,7 +531,7 @@ pub fn type_text_global(
 /// transitions.
 ///
 /// This is reserved for a caller that has guarded the exact target with
-/// `with_foreground_hid_activation`. Remote-input clients such as Screen
+/// `ForegroundHold`. Remote-input clients such as Screen
 /// Sharing forward virtual keycodes and modifier transitions, not the Unicode
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
@@ -497,10 +544,7 @@ pub fn type_text_physical_global(
 
     // Validate the complete payload before posting its first event. A string
     // containing an unsupported character must fail without partially typing.
-    let event_groups = text
-        .chars()
-        .map(physical_text_events)
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let event_groups = plan_physical_keys(text)?;
     for events in event_groups {
         let native_events = events
             .iter()
@@ -634,6 +678,19 @@ enum PhysicalEventType {
     KeyDown,
     KeyUp,
     FlagsChanged,
+}
+
+/// The key transitions of each press that types `text`.
+fn plan_physical_keys(text: &str) -> anyhow::Result<Vec<Vec<PhysicalTextEvent>>> {
+    plan_single_characters(text)
+        .into_iter()
+        .flat_map(|chunk| match chunk {
+            TypingChunk::Text(run) => run.chars().collect(),
+            TypingChunk::Control(ch) => vec![ch],
+            TypingChunk::CrLf => vec!['\n'],
+        })
+        .map(physical_text_events)
+        .collect()
 }
 
 fn physical_text_events(ch: char) -> anyhow::Result<Vec<PhysicalTextEvent>> {
@@ -928,7 +985,12 @@ fn canonical_key_name(key: &str) -> String {
 }
 
 pub(super) fn key_name_to_code(key: &str) -> anyhow::Result<u16> {
-    let code = match canonical_key_name(key).as_str() {
+    let canonical = canonical_key_name(key);
+    key_code_for_canonical(key, &canonical)
+}
+
+fn key_code_for_canonical(key: &str, canonical: &str) -> anyhow::Result<u16> {
+    let code = match canonical {
         "return" | "enter" => 36,
         "tab" => 48,
         "space" => 49,
@@ -1046,7 +1108,37 @@ impl KeyLayout {
     }
 }
 
-/// The virtual key a chord presses for `key` with `modifiers` held.
+/// The single non-whitespace, non-control character a canonicalized key name
+/// represents, or `None` for named, empty, whitespace, and control keys.
+///
+/// Only `Some(_)` keys consult the active keyboard layout; every other key
+/// resolves straight to its fixed US virtual key code without querying
+/// `NSRunningApplication` or Text Input Sources.
+fn layout_character(canonical_name: &str) -> Option<char> {
+    let mut chars = canonical_name.chars();
+    let (Some(character), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    (!character.is_whitespace() && !character.is_control()).then_some(character)
+}
+
+#[cfg(test)]
+fn chord_key_code(
+    key: &str,
+    modifiers: &[&str],
+    layout: Option<&KeyLayout>,
+) -> anyhow::Result<u16> {
+    let canonical = canonical_key_name(key);
+    let us = key_code_for_canonical(key, &canonical);
+    let (Some(character), Some(layout)) = (layout_character(&canonical), layout) else {
+        return us;
+    };
+    chord_key_code_for_char(us, character, modifiers, layout)
+}
+
+/// The virtual key a chord presses for a single printable `character` with
+/// `modifiers` held on `layout`, keeping `us` when the layer has no key for it
+/// or already maps `us` to `character`.
 ///
 /// A single printable character is pressed by the key that types it with
 /// those modifiers, so the app receives what the user's own keyboard sends
@@ -1058,20 +1150,12 @@ impl KeyLayout {
 /// key for, a named key, and every key when the layout could not be read keep
 /// the US position, as macOS does for a shortcut whose character is not on
 /// the layout.
-fn chord_key_code(
-    key: &str,
+fn chord_key_code_for_char(
+    us: anyhow::Result<u16>,
+    character: char,
     modifiers: &[&str],
-    layout: Option<&KeyLayout>,
+    layout: &KeyLayout,
 ) -> anyhow::Result<u16> {
-    let us = key_name_to_code(key);
-    let name = canonical_key_name(key);
-    let mut chars = name.chars();
-    let (Some(character), None, Some(layout)) = (chars.next(), chars.next(), layout) else {
-        return us;
-    };
-    if character.is_whitespace() || character.is_control() {
-        return us;
-    }
     let held = |code: u16| {
         modifiers.iter().any(|modifier| {
             modifier_key_code_and_flag(modifier).is_some_and(|(key, _)| key == code)
@@ -1116,8 +1200,32 @@ fn target_key_code(
     key: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<u16> {
-    let screen_sharing = pid.into().is_some_and(is_screen_sharing_pid);
-    chord_key_code(key, modifiers, target_layout(screen_sharing).as_deref())
+    target_key_code_with(
+        pid.into(),
+        key,
+        modifiers,
+        is_screen_sharing_pid,
+        target_layout,
+    )
+}
+
+fn target_key_code_with(
+    pid: Option<i32>,
+    key: &str,
+    modifiers: &[&str],
+    is_screen_sharing: impl FnOnce(i32) -> bool,
+    resolve_layout: impl FnOnce(bool) -> Option<Arc<KeyLayout>>,
+) -> anyhow::Result<u16> {
+    let canonical = canonical_key_name(key);
+    let us = key_code_for_canonical(key, &canonical);
+    let Some(character) = layout_character(&canonical) else {
+        return us;
+    };
+    let screen_sharing = pid.is_some_and(is_screen_sharing);
+    match resolve_layout(screen_sharing).as_deref() {
+        Some(layout) => chord_key_code_for_char(us, character, modifiers, layout),
+        None => us,
+    }
 }
 
 /// The virtual key `key` with `modifiers` presses on the current keyboard
@@ -1320,7 +1428,8 @@ mod tests {
     /// named by keycode-free names ("return") so the layout is not consulted.
     #[test]
     fn hid_key_primitives_send_nothing_to_a_security_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 4] = [
             ("press_key_global", |prompt| {
@@ -1340,12 +1449,10 @@ mod tests {
         for (name, primitive) in primitives {
             let capture = hid_sink::Capture::start();
             let error = primitive(PromptInput::Refuse).expect_err(name);
-            assert_eq!(
-                error
-                    .downcast_ref::<PromptProtected>()
-                    .map(|p| p.owner.as_str()),
-                Some("SecurityAgent"),
-                "{name}: {error}"
+            let refusal = Refusal::from(error);
+            assert!(
+                refusal.is(RefusalCode::SecurityPromptProtected),
+                "{name}: {refusal}"
             );
             assert_eq!(capture.posted(), 0, "{name} typed into the prompt");
             drop(capture);
@@ -1800,6 +1907,128 @@ mod tests {
         );
     }
 
+    #[test]
+    fn named_and_non_printable_keys_skip_screen_sharing_and_layout_lookups() {
+        for (key, expected) in [
+            ("space", 49),
+            ("Space", 49),
+            ("return", 36),
+            ("enter", 36),
+            ("tab", 48),
+            ("escape", 53),
+            ("esc", 53),
+            ("up", 126),
+            ("ArrowUp", 126),
+            ("down", 125),
+            ("left", 123),
+            ("right", 124),
+            ("backspace", 51),
+            ("delete", 51),
+            ("page_down", 121),
+            ("f1", 122),
+            ("f5", 96),
+            ("f12", 111),
+        ] {
+            let actual = target_key_code_with(
+                Some(42),
+                key,
+                &[],
+                |_| panic!("is_screen_sharing_pid must not run for {key:?}"),
+                |_| panic!("target_layout must not run for {key:?}"),
+            );
+            assert_eq!(actual.unwrap(), expected, "{key:?}");
+        }
+
+        for key in [
+            "", " ", "\t", "\n", "\r", "\u{00a0}", "\x01", "\x1b", "\x7f", "asterisk",
+        ] {
+            let actual = target_key_code_with(
+                Some(42),
+                key,
+                &[],
+                |_| panic!("is_screen_sharing_pid must not run for {key:?}"),
+                |_| panic!("target_layout must not run for {key:?}"),
+            );
+            assert!(actual.is_err(), "{key:?} should return Unknown key name");
+        }
+    }
+
+    #[test]
+    fn printable_single_characters_still_resolve_layout() {
+        let french = Arc::new(layout(FRENCH));
+        for (key, modifiers, expected) in [
+            ("a", &["cmd"][..], 12),
+            ("A", &["cmd"][..], 12),
+            (" a ", &["cmd"][..], 12),
+            ("=", &["cmd"][..], 44),
+            ("-", &["cmd"][..], 24),
+            ("0", &[][..], 29),
+        ] {
+            let ss_calls = std::cell::Cell::new(0usize);
+            let layout_arg = std::cell::Cell::new(None);
+            let actual = target_key_code_with(
+                Some(42),
+                key,
+                modifiers,
+                |pid| {
+                    assert_eq!(pid, 42);
+                    ss_calls.set(ss_calls.get() + 1);
+                    false
+                },
+                |screen_sharing| {
+                    layout_arg.set(Some(screen_sharing));
+                    (!screen_sharing).then(|| Arc::clone(&french))
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "{key:?}");
+            assert_eq!(ss_calls.get(), 1, "{key:?}");
+            assert_eq!(layout_arg.get(), Some(false), "{key:?}");
+        }
+
+        let german = Arc::new(layout(GERMAN));
+        assert_eq!(
+            target_key_code_with(Some(42), "ß", &[], |_| false, |_| Some(german)).unwrap(),
+            27
+        );
+
+        let hungarian = Arc::new(layout(HUNGARIAN));
+        assert_eq!(
+            target_key_code_with(Some(42), "0", &["cmd"], |_| false, |_| Some(hungarian)).unwrap(),
+            10
+        );
+
+        // Screen Sharing keeps the US position for printable chords.
+        let layout_arg = std::cell::Cell::new(None);
+        let us = target_key_code_with(
+            Some(99),
+            "a",
+            &["cmd"],
+            |pid| pid == 99,
+            |screen_sharing| {
+                layout_arg.set(Some(screen_sharing));
+                (!screen_sharing).then(|| Arc::clone(&french))
+            },
+        )
+        .unwrap();
+        assert_eq!(us, 0);
+        assert_eq!(layout_arg.get(), Some(true));
+
+        // Without a pid, screen-sharing is skipped while layout still resolves.
+        let local = target_key_code_with(
+            None,
+            "a",
+            &["cmd"],
+            |_| panic!("is_screen_sharing_pid must not run without a pid"),
+            |screen_sharing| {
+                assert!(!screen_sharing);
+                Some(Arc::clone(&french))
+            },
+        )
+        .unwrap();
+        assert_eq!(local, 12);
+    }
+
     /// Reads the host's real layout through Carbon: per-user state, so not in
     /// plain `cargo test`.
     #[test]
@@ -1835,6 +2064,62 @@ mod chunk_tests {
                 TypingChunk::Text("b"),
                 TypingChunk::Control('\n'),
             ]
+        );
+    }
+
+    /// Windows text ends a line with two characters for one press of Return. A
+    /// second Return submits again or adds an empty line.
+    #[test]
+    fn a_windows_line_ending_is_one_return() {
+        let returns = |text| {
+            plan_chunks(text)
+                .iter()
+                .filter(|chunk| !matches!(chunk, TypingChunk::Text(_)))
+                .count()
+        };
+        for (text, expected) in [
+            ("a\r\nb", 1),
+            ("\r\n", 1),
+            ("a\r\n\r\nb", 2),
+            ("a\rb\nc", 2),
+            ("\r\r\n", 2),
+            ("\n\r", 2),
+            ("\n\n", 2),
+        ] {
+            assert_eq!(returns(text), expected, "{text:?}");
+        }
+    }
+
+    /// Callers compare the characters sent with the length of their text.
+    #[test]
+    fn every_plan_presses_one_return_and_accounts_for_every_character() {
+        use TypingChunk::{Control, CrLf, Text};
+        let text = "ab\r\n😀\t\r";
+        let batched = [Text("ab"), CrLf, Text("😀"), Control('\t'), Control('\r')];
+        let single = [
+            Text("a"),
+            Text("b"),
+            CrLf,
+            Text("😀"),
+            Control('\t'),
+            Control('\r'),
+        ];
+        assert_eq!(plan_chunks(text), batched);
+        assert_eq!(plan_single_characters(text), single);
+        for plan in [plan_chunks(text), plan_single_characters(text)] {
+            let sent: usize = plan.iter().map(TypingChunk::chars).sum();
+            assert_eq!(sent, text.chars().count());
+        }
+
+        let pressed: Vec<u16> = plan_physical_keys("a\r\nb\n")
+            .unwrap()
+            .iter()
+            .map(|press| press[0].key_code)
+            .collect();
+        let code = |key| key_name_to_code(key).unwrap();
+        assert_eq!(
+            pressed,
+            [code("a"), code("return"), code("b"), code("return")]
         );
     }
 
@@ -1989,6 +2274,23 @@ mod unicode_typing_tests {
                     assert_eq!(event.text(), text);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_windows_line_ending_posts_one_return_and_counts_as_sent() {
+        let return_code = key_name_to_code("return").unwrap();
+        for delay_ms in [0, 1] {
+            let capture = pid_sink::Capture::start();
+            let sent = type_text_while(7, "a\r\nb", delay_ms, || true).unwrap();
+            assert_eq!(sent, 4);
+            let pressed: Vec<u16> = capture
+                .events()
+                .iter()
+                .filter(|event| event.key_down)
+                .map(|event| event.key_code)
+                .collect();
+            assert_eq!(pressed, [0, return_code, 0]);
         }
     }
 

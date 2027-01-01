@@ -213,12 +213,32 @@ try {
   } else {
     assert.deepEqual(
       tools.map((tool) => tool.name)
-        .filter((name) => name === 'get_browser_state' || name.startsWith('browser_'))
+        .filter((name) => name === 'get_browser_state' || name === 'select_browser_tab' || name.startsWith('browser_'))
         .sort(),
-      ['browser_cdp', 'browser_prepare', 'get_browser_state']
+      ['browser_cdp', 'browser_prepare', 'browser_window_tabs', 'get_browser_state', 'select_browser_tab']
     );
+    for (const [name, fields] of [
+      ['browser_window_tabs', ['pid', 'window_id']],
+      ['select_browser_tab', ['pid', 'tab_ref', 'window_id']],
+    ]) {
+      const tool = tools.find((tool) => tool.name === name);
+      assert.deepEqual([...tool.inputSchema.required].sort(), fields);
+      assert.equal(tool.inputSchema.additionalProperties, false);
+      assert.equal(tool.annotations.readOnlyHint, name === 'browser_window_tabs');
+      assert.equal(tool.outputSchema.type, 'object');
+    }
     const bind = tools.find((tool) => tool.name === 'get_browser_state').inputSchema;
-    assert.deepEqual(Object.keys(bind.properties).sort(), ['pid', 'refresh_target_id', 'session', 'window_id']);
+    assert.deepEqual(Object.keys(bind.properties).sort(), [
+      'include_screenshot',
+      'include_snapshot',
+      'pid',
+      'query',
+      'refresh_target_id',
+      'region',
+      'session',
+      'tab_id',
+      'window_id',
+    ]);
     assert.equal(bind.additionalProperties, false);
     assert(tools.some((tool) => tool.name === 'get_config'));
     const config = await client.callTool({ name: 'get_config', arguments: {} });

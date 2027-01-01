@@ -33,7 +33,7 @@ pub(crate) const MIN_AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.05;
 /// Shortest applied messaging timeout that can still prove an application's
 /// main thread is unresponsive. Clamped tail slices below this threshold are
 /// classified as plain timeouts instead of `AppUnresponsive`.
-const MIN_UNRESPONSIVE_TIMEOUT_SECONDS: f32 = 0.5;
+pub(crate) const MIN_UNRESPONSIVE_TIMEOUT_SECONDS: f32 = 0.5;
 
 /// Fraction of the applied messaging timeout a failed `kAXErrorCannotComplete`
 /// call must have waited to count as having waited out that timeout.
@@ -133,6 +133,29 @@ pub(crate) trait MessagingTimeout {
 impl MessagingTimeout for Ax {
     fn set_messaging_timeout(&self, seconds: f32) {
         self.set_timeout(seconds);
+    }
+}
+
+impl Ax {
+    /// One optional read during an action's remaining observation budget.
+    /// A late reply cannot shorten a wait or confirm an effect. Unlike the
+    /// tree walker these short probes have no minimum time slice.
+    pub(crate) fn read_until<T>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(AXUIElementRef) -> Option<T>,
+    ) -> Option<T> {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        // Setting a zero timeout would restore the system default.
+        if left.is_zero()
+            || unsafe { AXUIElementSetMessagingTimeout(**self, left.as_secs_f32()) }
+                != kAXErrorSuccess
+        {
+            return None;
+        }
+        let _reset = ElementTimeoutReset::new(self);
+        let value = read(**self)?;
+        (Instant::now() < deadline).then_some(value)
     }
 }
 
@@ -260,7 +283,7 @@ pub(crate) unsafe fn app_unresponsive(app: AXUIElementRef) -> bool {
 }
 
 /// [`app_unresponsive`] for `pid`. Ensures the process-wide 2 s messaging
-/// timeout is installed so direct callers that bypass `tools::register_all`
+/// timeout is installed so direct callers that bypass `registry::register_all`
 /// do not inherit the system's 6 s default.
 pub fn pid_unresponsive(pid: i32) -> bool {
     install_default_messaging_timeout();

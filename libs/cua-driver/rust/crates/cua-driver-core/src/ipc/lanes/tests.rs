@@ -23,6 +23,34 @@ async fn cancelled_partial_reads_resume_and_incomplete_commands_never_run() {
     assert!(line(&json!("12345"), 7).is_err());
 }
 
+#[tokio::test]
+async fn a_line_over_the_limit_is_skipped_whole() {
+    // The second line fills the buffer several times before it ends.
+    let sent = b"first\n12345678901234567890123\n1234567\n12345678\nlast\n";
+    let mut input = Lines::new(&sent[..], 8);
+    for expected in [
+        Input::Line(b"first\n".into()),
+        Input::TooLong,
+        Input::Line(b"1234567\n".into()),
+        Input::TooLong,
+        Input::Line(b"last\n".into()),
+    ] {
+        assert_eq!(input.next_input().await.unwrap(), Some(expected));
+    }
+    assert_eq!(input.next_input().await.unwrap(), None);
+
+    // It is reported before it ends, and a cancelled read resumes inside it.
+    let (mut tx, rx) = tokio::io::duplex(100);
+    let mut input = Lines::new(BufReader::new(rx), 8);
+    tx.write_all(b"123456789").await.unwrap();
+    assert_eq!(input.next_input().await.unwrap(), Some(Input::TooLong));
+    let rest = tokio::time::timeout(Duration::from_millis(10), input.next_input());
+    assert!(rest.await.is_err());
+    tx.write_all(b"0\nok\n").await.unwrap();
+    let next = input.next_input().await.unwrap();
+    assert_eq!(next, Some(Input::Line(b"ok\n".into())));
+}
+
 #[test]
 fn malformed_or_duplicate_commands_neither_initialize_nor_interrupt_the_actor() {
     let mut commands = Commands::default();
@@ -275,7 +303,6 @@ async fn socket_transfers_only_a_private_read_only_handle_and_keeps_buffered_rec
     let client = async {
         let mut client = Client::open(LocalIpcStream(client), Surface::Tools { text_only: false })
             .await
-            .unwrap()
             .unwrap();
         let msg = client.reader.receive().await.unwrap().unwrap();
         let Message::Frame { frame, .. } = msg.message else {
@@ -322,21 +349,18 @@ async fn a_byte_relay_can_read_the_ack_without_a_second_wakeup() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn only_a_legacy_success_can_downgrade() {
-    for (reply, legacy) in [
-        (json!({"ok":true,"result":{"session_begin":true}}), true),
-        (json!({"ok":false,"error":"permission denied"}), false),
-        (
-            json!({"ok":true,"result":{"session_begin":true,"version":2}}),
-            false,
-        ),
-        (json!({"ok":true,"result":{"session_begin":"true"}}), false),
+async fn a_client_refuses_any_other_acknowledgement() {
+    for reply in [
+        json!({"ok":true,"result":{"session_begin":true}}),
+        json!({"ok":false,"error":"permission denied"}),
+        json!({"ok":true,"result":{"session_begin":true,"version":2}}),
+        json!({"ok":true,"result":{"session_begin":"true"}}),
     ] {
         let (mut server, client) = tokio::net::UnixStream::pair().unwrap();
         send(&mut server, &reply).await.unwrap();
         let result =
             Client::open(LocalIpcStream(client), Surface::Tools { text_only: false }).await;
-        assert_eq!(matches!(result, Ok(None)), legacy);
+        assert!(result.is_err(), "{reply}");
     }
 }
 
@@ -350,7 +374,6 @@ async fn killed_consumer_releases_the_mapping() {
     if let Ok(path) = std::env::var(CHILD) {
         let mut client = Client::connect(&path, Surface::Tools { text_only: false })
             .await
-            .unwrap()
             .unwrap();
         let event = client.reader.receive().await.unwrap().unwrap();
         let Message::Frame { frame, .. } = event.message else {
@@ -472,7 +495,6 @@ async fn windows_pipe_transfers_read_only_mapping_and_keeps_buffered_records() {
         let pipe = ClientOptions::new().open(&pipe_name).unwrap();
         let mut client = Client::open(LocalIpcStream(pipe), Surface::Tools { text_only: false })
             .await
-            .unwrap()
             .unwrap();
         let msg = client.reader.receive().await.unwrap().unwrap();
         let Message::Frame { frame, .. } = msg.message else {
@@ -488,39 +510,25 @@ async fn windows_pipe_transfers_read_only_mapping_and_keeps_buffered_records() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_only_a_legacy_success_can_downgrade() {
+async fn windows_a_client_refuses_any_other_acknowledgement() {
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
     let missing_mapping = uuid::Uuid::new_v4().to_string();
-    for (reply, legacy, check_session_context) in [
-        (
-            json!({"ok":true,"result":{"session_begin":true}}),
-            true,
-            false,
-        ),
-        (
-            json!({"ok":false,"error":"permission denied"}),
-            false,
-            false,
-        ),
+    for (reply, check_session_context) in [
+        (json!({"ok":true,"result":{"session_begin":true}}), false),
+        (json!({"ok":false,"error":"permission denied"}), false),
         (
             json!({"ok":true,"result":{"session_begin":true,"version":2}}),
             false,
-            false,
         ),
-        (
-            json!({"ok":true,"result":{"session_begin":"true"}}),
-            false,
-            false,
-        ),
+        (json!({"ok":true,"result":{"session_begin":"true"}}), false),
         (
             json!({"ok":true,"result":{"session_begin":true,"version":1,"session":"s","mapping":missing_mapping}}),
-            false,
             true,
         ),
     ] {
         let pipe_name = format!(
-            r"\\.\pipe\cua-driver-lanes-legacy-{}-{}",
+            r"\\.\pipe\cua-driver-lanes-refused-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         );
@@ -539,31 +547,23 @@ async fn windows_only_a_legacy_success_can_downgrade() {
         let pipe = ClientOptions::new().open(&pipe_name).unwrap();
         let result = Client::open(LocalIpcStream(pipe), Surface::Tools { text_only: false }).await;
         server.await.unwrap();
-        if legacy {
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {reply}, got Ok"));
+        if check_session_context {
+            let text = format!("{error}");
             assert!(
-                matches!(result, Ok(None)),
-                "expected legacy downgrade for {reply}: err={:?}",
-                result.err()
+                text.contains("client session ") && text.contains("daemon session "),
+                "missing session context in Client::open error: {text}"
             );
-        } else {
-            let error = result
-                .err()
-                .unwrap_or_else(|| panic!("expected error for {reply}, got Ok"));
-            if check_session_context {
-                let text = format!("{error}");
-                assert!(
-                    text.contains("client session ") && text.contains("daemon session "),
-                    "missing session context in Client::open error: {text}"
-                );
-                assert!(
-                    text.contains("0x80070002"),
-                    "missing Win32 HRESULT in Client::open error: {text}"
-                );
-                assert!(
-                    !text.contains(&missing_mapping),
-                    "Client::open error leaked mapping UUID: {text}"
-                );
-            }
+            assert!(
+                text.contains("0x80070002"),
+                "missing Win32 HRESULT in Client::open error: {text}"
+            );
+            assert!(
+                !text.contains(&missing_mapping),
+                "Client::open error leaked mapping UUID: {text}"
+            );
         }
     }
 }
@@ -583,61 +583,21 @@ fn windows_cross_session_alias_round_trips_published_frames() {
     assert_eq!(dst, payload);
 }
 
-#[cfg(windows)]
-#[tokio::test]
-async fn windows_session_query_error_allows_legacy_downgrade_but_fails_v1() {
-    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
-
-    let live_frames = FrameWriter::new().unwrap();
-    let live_id = live_frames.handle.wire_id().to_string();
-
-    for (reply, expect_legacy) in [
-        (json!({"ok":true,"result":{"session_begin":true}}), true),
-        (
-            json!({"ok":true,"result":{"session_begin":true,"version":1,"session":"s","mapping":live_id}}),
-            false,
-        ),
+#[test]
+fn an_exclusion_client_requires_every_document_from_the_serving_process() {
+    let local = ["first".to_string(), "second".to_string()];
+    assert!(require_exclusions(&[], &json!({})).is_ok());
+    for response in [
+        json!({}),
+        json!({"exclusion_documents":"first"}),
+        json!({"exclusion_documents":["first"]}),
+        json!({"exclusion_documents":["first","old"]}),
     ] {
-        let pipe_name = format!(
-            r"\\.\pipe\cua-driver-lanes-sesserr-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        );
-        let server_pipe = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)
-            .unwrap();
-        let server_reply = reply.clone();
-        let server = tokio::spawn(async move {
-            server_pipe.connect().await.unwrap();
-            let (read, mut write) = tokio::io::split(server_pipe);
-            let mut commands = Lines::new(BufReader::new(read), MAX_COMMAND);
-            let _ = commands.next().await.unwrap();
-            send(&mut write, &server_reply).await.unwrap();
-        });
-        let pipe = ClientOptions::new().open(&pipe_name).unwrap();
-        let result = Client::open_with_session(
-            LocalIpcStream(pipe),
-            Surface::Tools { text_only: false },
-            Err(anyhow::anyhow!("simulated session lookup failure")),
-        )
-        .await;
-        server.await.unwrap();
-        if expect_legacy {
-            assert!(
-                matches!(result, Ok(None)),
-                "legacy ack must still downgrade when session lookup fails: err={:?}",
-                result.err()
-            );
-        } else {
-            let error = result
-                .err()
-                .expect("v1 ack must fail closed when session lookup fails");
-            let text = format!("{error:#}");
-            assert!(
-                text.contains("could not resolve daemon session id"),
-                "unexpected v1 session lookup error: {text}"
-            );
-        }
+        assert!(require_exclusions(&local, &response).is_err());
     }
+    assert!(require_exclusions(
+        &local,
+        &json!({"exclusion_documents":["extra","second","first"]})
+    )
+    .is_ok());
 }

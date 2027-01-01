@@ -47,7 +47,7 @@ jobs:
       # pull request and reads the same file list, so both events compute one set.
       # Any failure here fails the gate: nothing is skipped on error.
       - name: Check out the selector from the base commit
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           path: base
@@ -77,7 +77,7 @@ jobs:
             pnpm-workspace.yaml
           sparse-checkout-cone-mode: false
       - name: Check out the pull request's manifests
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: head
           persist-credentials: false
@@ -148,7 +148,7 @@ jobs:
         run: python3 base/.github/scripts/cua_driver_certification.py queue
       - name: Check out the release candidate with its history
         if: ${{ steps.release_queue.outputs.release == 'true' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: queue
           ref: ${{ steps.driver_certification.outputs.release_head || github.event.merge_group.head_sha }}
@@ -200,7 +200,7 @@ jobs:
       #    means the `local-ci` status.
       #  - The benchmark image catalog pull request (cd-bench-images.yml) is likewise signed off by
       #    `CI: Quick` only when ci_gate_bench_image_catalog.py, read from the base commit, confirms the
-      #    release App opened it from chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7> in this
+      #    release App opened it from images/bench-(osworld|web)-catalog in this
       #    repository into main, it is open and not a draft, its head is the gated commit (or the queue
       #    ref names it), and it modifies only libs/images/bench/<bench>/lock.json for that matching
       #    benchmark (plus optionally libs/images/sandbox-images.json and libs/cua-bench/cua_bench/images.py).
@@ -272,7 +272,7 @@ jobs:
                 kind=spaces-bundle-cua
                 what="a successful CI: Quick run (automated Cua Spaces bundled cua pull request)"
               fi
-            elif [[ "$head_ref" == chore/bench-*-catalog-* ]]; then
+            elif [[ "$head_ref" == images/bench-*-catalog ]]; then
               verdict=$(python3 -I base/.github/scripts/ci_gate_bench_image_catalog.py \
                 --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
                 --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
@@ -331,7 +331,7 @@ jobs:
           # IGNORE_RE (from the scope step) names workflow files that belong only to areas this PR
           # did not touch. Empty means wait for every run.
           # contributor-attribution enforces the CLA, so the gate never waits on cla.yml.
-          scope_jq='(.path | test("claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|(^|/)cla[.]yml($|@)") | not) and ((env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not))'
+          scope_jq='(.path | test("claude-auto-fix|(^|/)cla[.]yml($|@)") | not) and ((env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not))'
           list_runs() {
             api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$1&per_page=100" \
               --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\", (.path | sub(\"@.*\"; \"\") | split(\"/\") | last)] | @tsv"

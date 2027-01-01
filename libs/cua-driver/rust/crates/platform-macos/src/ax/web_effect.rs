@@ -21,16 +21,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::pacing::poll_until;
+use crate::events::AxWait;
+use cua_driver_core::desktop_state::Dispatch;
 
-use super::batch::{NodeAttr, NodeAttributes};
+use super::batch::{NodeAttr, NodeAttributes, PAGE_ATTRS};
 use super::bindings::Ax;
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 
 /// How long after the press the page may take to show its change. A press the
 /// page handled showed up in the tree within about 100 ms on Chrome.
 pub(crate) const SETTLE: Duration = Duration::from_millis(500);
-const POLL: Duration = Duration::from_millis(40);
 /// A window bigger than this reads as `Unknown`: no no-op claim on a window
 /// the probe did not read whole.
 const MAX_NODES: usize = 4_000;
@@ -74,19 +74,32 @@ impl PageProbe {
 
     /// Watch the window until it changes or `SETTLE` after `pressed_at` runs
     /// out.
-    pub(crate) fn settle(&self, pressed_at: Instant) -> PageChange {
-        watch(
+    pub(crate) fn settle(&self, wait: &AxWait<'_>, pressed_at: Instant) -> PageChange {
+        let settle = pressed_at + SETTLE;
+        let until = Dispatch::current().limit(settle);
+        let outcome = watch(
+            wait,
             self.before,
-            SETTLE.saturating_sub(pressed_at.elapsed()),
+            until.saturating_duration_since(Instant::now()),
             || unsafe { read_window(self.pid, &self.window) },
-        )
+        );
+        if outcome == PageChange::Unchanged && until < settle {
+            PageChange::Unknown
+        } else {
+            outcome
+        }
     }
 }
 
 /// Read until the page differs from `before` or `limit` runs out.
 /// A read that fails makes the outcome `Unknown`.
-fn watch(before: u64, limit: Duration, mut read: impl FnMut() -> Option<u64>) -> PageChange {
-    poll_until(limit, POLL, || match read() {
+fn watch(
+    wait: &AxWait<'_>,
+    before: u64,
+    limit: Duration,
+    mut read: impl FnMut() -> Option<u64>,
+) -> PageChange {
+    wait.readback(limit, |_| match read() {
         None => Some(PageChange::Unknown),
         Some(now) => (now != before).then_some(PageChange::Changed),
     })
@@ -126,19 +139,6 @@ const CHROME_ATTRS: [NodeAttr; 6] = [
     NodeAttr::Selected,
     NodeAttr::Children,
 ];
-/// The attributes the digest reads on a page node.
-const PAGE_ATTRS: [NodeAttr; 10] = [
-    NodeAttr::Role,
-    NodeAttr::Subrole,
-    NodeAttr::Value,
-    NodeAttr::Enabled,
-    NodeAttr::Selected,
-    NodeAttr::Children,
-    NodeAttr::Title,
-    NodeAttr::Description,
-    NodeAttr::Position,
-    NodeAttr::Size,
-];
 
 /// One digest of the subtree under `window`, or `None` when the read did not
 /// cover every node within the budget.
@@ -157,11 +157,11 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
         if visited > MAX_NODES || started.elapsed() > READ_BUDGET {
             return None;
         }
-        node.set_timeout(MESSAGING_TIMEOUT_SECONDS);
-        let attrs = NodeAttributes::read(*node, children_read_for(parent_in_native_menu));
-        if !matches!(attrs, NodeAttributes::Batch(_)) {
-            return None;
-        }
+        let attrs = NodeAttributes::for_page(
+            &node,
+            children_read_for(parent_in_native_menu),
+            MESSAGING_TIMEOUT_SECONDS,
+        )?;
         let role = attrs.string(NodeAttr::Role);
         // Compute in_page BEFORE the menu-read decision: ARIA menuitem
         // elements inside web content must always have their children read.
@@ -177,30 +177,25 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
         {
             return None;
         }
+        let title = if is_window || in_page {
+            attrs.string(NodeAttr::Title)
+        } else {
+            None
+        };
         if is_window {
-            attrs.string(NodeAttr::Title).hash(&mut hasher);
+            title.hash(&mut hasher);
         }
+        let selected = attrs.bool(NodeAttr::Selected);
         // In web content, always read children (ARIA menus are safe).
         let reads_children = in_page
             || may_read_children(
                 role.as_deref().unwrap_or_default(),
-                attrs.bool(NodeAttr::Selected),
+                selected,
                 attrs.screen_rect().is_some(),
             );
 
-        // A Single fallback whose circuit breaker tripped on the scalar reads
-        // above must bail before the children branch, which otherwise skips the
-        // timed_out check when reads_children is false.
-        if attrs.timed_out() {
-            return None;
-        }
-
         let children = if reads_children {
-            let (children, timed_out) = attrs.children_of(*node);
-            if timed_out {
-                return None;
-            }
-            children
+            attrs.children_of().ok()?
         } else {
             Vec::new()
         };
@@ -210,10 +205,10 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
                 .stringish(NodeAttr::Value)
                 .map(|value| value.state_value),
             enabled: attrs.bool(NodeAttr::Enabled),
-            selected: attrs.bool(NodeAttr::Selected),
+            selected,
             children: children.len(),
             text: in_page.then(|| NodeText {
-                title: attrs.string(NodeAttr::Title),
+                title,
                 description: attrs.string(NodeAttr::Description),
                 frame: attrs.screen_rect().map(|rect| rect.map(f64::to_bits)),
             }),
@@ -234,9 +229,14 @@ mod tests {
 
     /// Scripted reads, then the page as it was.
     fn run(limit: Duration, reads: &[Option<u64>]) -> (PageChange, usize) {
+        let signals = crate::events::AxSignals::new();
+        let wait = signals.arm(42, &[crate::events::AxSignal::ValueChanged]);
         let mut count = 0;
-        let outcome = watch(7, limit, || {
+        let outcome = watch(&wait, 7, limit, || {
             count += 1;
+            if count < reads.len() {
+                signals.notify(42, crate::events::AxSignal::ValueChanged);
+            }
             reads.get(count - 1).copied().unwrap_or(Some(7))
         });
         (outcome, count)
@@ -245,9 +245,12 @@ mod tests {
     #[test]
     fn a_page_that_never_changes_is_unchanged_after_the_settle_window() {
         assert_eq!(run(Duration::ZERO, &[]), (PageChange::Unchanged, 1));
-        let (outcome, reads) = run(POLL, &[]);
+        let (outcome, reads) = run(Duration::from_millis(30), &[]);
         assert_eq!(outcome, PageChange::Unchanged);
-        assert!(reads >= 2, "read once more when the window is spent");
+        assert_eq!(
+            reads, 2,
+            "only the initial and final reads without a notice"
+        );
     }
 
     #[test]

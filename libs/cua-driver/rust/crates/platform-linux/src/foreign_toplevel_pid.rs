@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::wlr_foreign_toplevel::PidOwnership;
+use cua_driver_core::browser::{BrowserIdentity, BrowserProduct};
 
 /// One foreign toplevel awaiting PID attribution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,22 +191,25 @@ pub(crate) struct ExactAtspiResult {
     pub claimed_atspi: Vec<bool>,
 }
 
-/// Browser family used for Chromium/PWA correlation without cross-matching
-/// distinct browsers (for example Brave vs Chromium).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Keep ambiguous Chrome/Chromium PWA IDs separate from a positively
+/// identified product. Other Chromium derivatives must never cross-match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChromiumBrand {
-    GoogleChrome,
-    Chromium,
-    /// Generic `chrome-...` (Chromium and Chrome both emit `chrome-<id>-...`
-    /// for `--app=` / installed PWAs) or an unbranded `chrome` binary.
+    Product(BrowserIdentity),
     ChromeOrChromium,
-    Brave,
-    Edge,
-    Vivaldi,
-    Opera,
 }
 
 impl ChromiumBrand {
+    fn identify(name: &str) -> Option<Self> {
+        let browser = BrowserProduct::identify(name).filter(|b| b.is_chromium())?;
+        if browser.kind == BrowserProduct::GoogleChrome
+            && name.trim().to_ascii_lowercase().starts_with("chrome")
+        {
+            return Some(Self::ChromeOrChromium);
+        }
+        Some(Self::Product(browser))
+    }
+
     fn compatible(self, other: Self) -> bool {
         self == other
             || (self.shares_family(other)
@@ -213,25 +217,27 @@ impl ChromiumBrand {
     }
 
     fn shares_family(self, other: Self) -> bool {
-        self == other
-            || (matches!(
-                self,
-                Self::GoogleChrome | Self::Chromium | Self::ChromeOrChromium
-            ) && matches!(
-                other,
-                Self::GoogleChrome | Self::Chromium | Self::ChromeOrChromium
-            ))
+        let chrome = |brand| match brand {
+            Self::ChromeOrChromium => true,
+            Self::Product(browser) => matches!(
+                browser.kind,
+                BrowserProduct::GoogleChrome | BrowserProduct::Chromium
+            ),
+        };
+        self == other || (chrome(self) && chrome(other))
     }
 }
 
 /// Strip a trailing `.desktop` suffix (ASCII case-insensitive) and whitespace.
 pub(crate) fn strip_desktop_suffix(value: &str) -> &str {
     let trimmed = value.trim();
-    if trimmed.len() > 8 && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case(".desktop") {
-        &trimmed[..trimmed.len() - 8]
-    } else {
-        trimmed
-    }
+    // App names can be in any script, so the cut may fall inside a character.
+    trimmed
+        .len()
+        .checked_sub(".desktop".len())
+        .and_then(|at| trimmed.split_at_checked(at))
+        .filter(|(id, suffix)| !id.is_empty() && suffix.eq_ignore_ascii_case(".desktop"))
+        .map_or(trimmed, |(id, _)| id)
 }
 
 fn basename(path: &str) -> &str {
@@ -553,48 +559,36 @@ pub(crate) fn parse_environ_hint(raw: &[u8], pid: u32) -> ProcessEnvHint {
     hint
 }
 
-fn split_desktop_exec_tokens(exec_raw: &str) -> Vec<String> {
+/// Split before substituting field codes so a URL or filename is always a
+/// single argument. Identity matching drops the codes, launching needs them.
+pub(crate) fn desktop_exec_tokens(exec_raw: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = exec_raw.chars().peekable();
+    let mut started = false;
+    let mut chars = exec_raw.chars();
     while let Some(ch) = chars.next() {
         match quote {
             Some(q) if ch == q => quote = None,
-            Some('"') if ch == '\\' => {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
+            Some('"') if ch == '\\' => current.push(chars.next()?),
             Some(_) => current.push(ch),
             None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == '\\' => {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
+            None if ch == '\\' => current.push(chars.next()?),
             None if ch.is_whitespace() => {
-                if !current.is_empty() {
+                if started {
                     tokens.push(std::mem::take(&mut current));
+                    started = false;
                 }
+                continue;
             }
             None => current.push(ch),
         }
+        started = true;
     }
-    if !current.is_empty() {
+    if started {
         tokens.push(current);
     }
-    tokens
-        .into_iter()
-        .filter(|tok| {
-            !(tok.starts_with('%') && tok.len() == 2)
-                && tok != "@@"
-                && tok != "@@u"
-                && tok != "@@U"
-                && tok != "@@f"
-                && tok != "@@F"
-        })
-        .collect()
+    quote.is_none().then_some(tokens)
 }
 
 fn is_field_code_or_empty(tok: &str) -> bool {
@@ -736,7 +730,11 @@ fn normalize_abs_path(raw: &str) -> Option<String> {
 
 /// Parse an XDG desktop entry `Exec=` string into normalized matching metadata.
 pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
-    let tokens = split_desktop_exec_tokens(exec_raw);
+    let mut tokens = desktop_exec_tokens(exec_raw).unwrap_or_default();
+    tokens.retain(|tok| {
+        !is_field_code_or_empty(tok)
+            && !matches!(tok.as_str(), "@@" | "@@u" | "@@U" | "@@f" | "@@F")
+    });
     let mut i = 0;
 
     // Skip leading `env [FLAGS] [KEY=VAL ...]`.
@@ -939,15 +937,7 @@ fn chromium_pwa_brand(id: &str) -> Option<ChromiumBrand> {
         return Some(ChromeOrChromium);
     }
     let (prefix, rest) = id.split_once('-')?;
-    let brand = match prefix {
-        "chrome" => ChromeOrChromium,
-        "chromium" => Chromium,
-        "brave" => Brave,
-        "msedge" => Edge,
-        "vivaldi" => Vivaldi,
-        "opera" => Opera,
-        _ => return None,
-    };
+    let brand = ChromiumBrand::identify(prefix)?;
     let pwa = rest.contains("__")
         || rest
             .split('-')
@@ -956,93 +946,21 @@ fn chromium_pwa_brand(id: &str) -> Option<ChromiumBrand> {
 }
 
 fn chromium_brand_from_app_id(id: &str) -> Option<ChromiumBrand> {
-    use ChromiumBrand::*;
-    Some(match id {
-        "google-chrome"
-        | "google-chrome-stable"
-        | "google-chrome-beta"
-        | "google-chrome-unstable"
-        | "com.google.chrome"
-        | "com.google.chrome.dev"
-        | "com.google.chrome.beta"
-        | "com.google.chrome.canary" => GoogleChrome,
-        "chromium"
-        | "chromium-browser"
-        | "chromium-freeworld"
-        | "org.chromium.chromium"
-        | "chromium_chromium" => Chromium,
-        "chrome" | "chrome-stable" | "chrome-beta" | "chrome-dev" | "chrome-unstable"
-        | "chrome-canary" => ChromeOrChromium,
-        "brave"
-        | "brave-browser"
-        | "brave-browser-stable"
-        | "brave-browser-beta"
-        | "brave-browser-nightly"
-        | "com.brave.browser" => Brave,
-        "msedge"
-        | "microsoft-edge"
-        | "microsoft-edge-stable"
-        | "microsoft-edge-beta"
-        | "microsoft-edge-dev"
-        | "com.microsoft.edge"
-        | "com.microsoft.edge.dev" => Edge,
-        "vivaldi" | "vivaldi-stable" | "vivaldi-snapshot" | "com.vivaldi.vivaldi" => Vivaldi,
-        "opera" | "opera-stable" | "opera-beta" | "opera-developer" => Opera,
-        _ => return chromium_pwa_brand(id),
-    })
+    ChromiumBrand::identify(id).or_else(|| chromium_pwa_brand(id))
 }
 
 fn chromium_brand_from_process(
     exe_name: Option<&str>,
     exe_path: Option<&str>,
 ) -> Option<ChromiumBrand> {
-    use ChromiumBrand::*;
-    let path = exe_path.map(str::to_ascii_lowercase).unwrap_or_default();
-    let by_path = [
-        ("/google/chrome", GoogleChrome),
-        ("/brave.com/brave", Brave),
-        ("/brave-browser", Brave),
-        ("/microsoft/msedge", Edge),
-        ("/microsoft-edge", Edge),
-        ("/vivaldi", Vivaldi),
-        ("/opera", Opera),
-        ("/chromium", Chromium),
-    ];
-    if let Some((_, brand)) = by_path.into_iter().find(|(part, _)| path.contains(part)) {
-        return Some(brand);
-    }
-    Some(
-        match normalize_exe_name(exe_name?).to_ascii_lowercase().as_str() {
-            "google-chrome"
-            | "google-chrome-stable"
-            | "google-chrome-beta"
-            | "google-chrome-unstable" => GoogleChrome,
-            "chromium" | "chromium-browser" | "chromium-freeworld" | "chromium-bin" => Chromium,
-            "chrome" => ChromeOrChromium,
-            "brave" | "brave-browser" => Brave,
-            "msedge" | "microsoft-edge" => Edge,
-            "vivaldi" | "vivaldi-bin" => Vivaldi,
-            "opera" => Opera,
-            _ => return None,
-        },
-    )
+    exe_path
+        .and_then(BrowserProduct::chrome_distribution)
+        .map(ChromiumBrand::Product)
+        .or_else(|| ChromiumBrand::identify(normalize_exe_name(exe_name?)))
 }
 
 fn chromium_brand_from_atspi(app_name: &str, exe_name: Option<&str>) -> Option<ChromiumBrand> {
-    use ChromiumBrand::*;
-    if let Some(brand) = chromium_brand_from_process(exe_name, None) {
-        return Some(brand);
-    }
-    Some(match app_name.trim().to_ascii_lowercase().as_str() {
-        "google chrome" | "google-chrome" => GoogleChrome,
-        "chromium" | "chromium-browser" | "chromium web browser" => Chromium,
-        "chrome" => ChromeOrChromium,
-        "brave" | "brave browser" | "brave-browser" => Brave,
-        "microsoft edge" | "microsoft-edge" | "msedge" => Edge,
-        "vivaldi" | "vivaldi-stable" => Vivaldi,
-        "opera" => Opera,
-        _ => return None,
-    })
+    chromium_brand_from_process(exe_name, None).or_else(|| ChromiumBrand::identify(app_name))
 }
 
 fn camel_to_kebab(input: &str) -> String {
@@ -1126,16 +1044,7 @@ fn is_libreoffice_key(lower: &str) -> bool {
 }
 
 fn is_firefox_key(lower: &str) -> bool {
-    matches!(
-        lower,
-        "firefox"
-            | "firefox-esr"
-            | "firefox-bin"
-            | "firefox-developer-edition"
-            | "firefox-nightly"
-            | "org.mozilla.firefox"
-            | "firefox_firefox"
-    )
+    BrowserProduct::identify(lower).is_some_and(|b| b.kind == BrowserProduct::Firefox)
 }
 
 #[derive(Default)]
@@ -2357,6 +2266,69 @@ mod tests {
             no_env,
         );
         assert_eq!(ambig.matched, vec![None]);
+    }
+
+    #[test]
+    fn strips_desktop_suffix_from_names_in_any_script() {
+        for (value, id) in [
+            ("org.gnome.Calculator.desktop", "org.gnome.Calculator"),
+            (" Foot.DESKTOP ", "Foot"),
+            ("文件管理.desktop", "文件管理"),
+            // Eight bytes from the end is inside a character.
+            ("文件管理", "文件管理"),
+            ("Калькулятор1", "Калькулятор1"),
+            ("é.desktop", "é"),
+            (".desktop", ".desktop"),
+            ("foot", "foot"),
+            ("", ""),
+        ] {
+            assert_eq!(strip_desktop_suffix(value), id, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn localized_app_names_do_not_break_correlation() {
+        let toplevels = [
+            ToplevelInput {
+                app_id: "org.gnome.Calculator",
+                title: "Calculator",
+            },
+            ToplevelInput {
+                app_id: "文件管理",
+                title: "主目录",
+            },
+        ];
+        let desktops = [desktop(
+            "org.gnome.Calculator",
+            "Calculator",
+            "/usr/bin/gnome-calculator %U",
+            None,
+        )];
+        let atspi = [AtspiCandidate {
+            pid: Some(601),
+            app_name: "文件管理",
+            title: "主目录 - 文件管理",
+            exe_name: Some("file-manager"),
+        }];
+        let procs = [
+            proc_entry(501, "/usr/bin/gnome-calculator", b"gnome-calculator\0"),
+            proc_entry(601, "/usr/bin/file-manager", b"file-manager\0"),
+        ];
+        let res = correlate_toplevels(
+            &toplevels,
+            true,
+            &atspi,
+            &[],
+            &procs,
+            &desktops,
+            &session(),
+            true,
+            no_env,
+        );
+        assert_eq!(
+            res.matched,
+            vec![Some(ToplevelMatch::Pid(501)), Some(ToplevelMatch::Atspi(0))]
+        );
     }
 
     #[test]
@@ -3625,6 +3597,24 @@ mod tests {
             |pid| (pid == 712).then(|| gio_env.clone()).flatten(),
         );
         assert_eq!(diff_unit.matched, vec![None]);
+    }
+
+    #[test]
+    fn native_browser_names_and_bundles_correlate_without_crossing_distributions() {
+        let helium = chromium_brand_from_app_id("net.imput.helium").unwrap();
+        assert_eq!(
+            chromium_brand_from_atspi("Helium Browser", None),
+            Some(helium)
+        );
+        assert_eq!(
+            chromium_brand_from_process(Some("chrome"), Some("/opt/helium/chrome")),
+            Some(helium)
+        );
+        assert!(!helium.compatible(chromium_brand_from_app_id("com.google.chrome").unwrap()));
+        assert!(!helium.compatible(chromium_brand_from_app_id("com.brave.browser").unwrap()));
+        assert!(!helium.compatible(ChromiumBrand::ChromeOrChromium));
+        assert!(is_firefox_key("firefox_firefox"));
+        assert!(!is_firefox_key("zen"));
     }
 
     #[test]

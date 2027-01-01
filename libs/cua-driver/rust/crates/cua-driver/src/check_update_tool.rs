@@ -4,25 +4,15 @@
 //! `check_for_update` MCP tool — programmatic mirror of
 //! `cua-driver check-update`.
 //!
-//! Lives in the `cua-driver` binary crate (not in `cua-driver-core` or the
-//! per-platform `tools/` modules) for one reason: the implementation calls
-//! into `version_check`, which pulls `ureq` + rustls. Putting that crypto
-//! stack into `cua-driver-core` would propagate it into every platform
-//! crate's dep graph and break cross-target builds from macOS host (ring's
-//! C bits can't find MSVC headers without an MSVC toolchain installed).
-//! Keeping it here, behind a thin registry-injection seam, means
-//! `cua-driver` keeps its existing dep footprint while every platform's
-//! tool table still exposes the new MCP tool.
-//!
-//! Registered by [`register_into`] from `main.rs` immediately after the
-//! per-platform `register_tools()` call, so the result is identical to
-//! the per-platform tools registering it themselves.
+//! It lives in this crate, not in `cua-driver-core`, because the update check
+//! needs an HTTP client that the core and platform crates do not link. The
+//! hosts register it through `DriverHostOptions::register_host_tools`.
 
 use serde_json::Value;
 
 use cua_driver_core::{
     protocol::ToolResult,
-    tool::{ToolDef, ToolRegistry},
+    wire::{ToolDef, Wire},
 };
 
 fn def() -> ToolDef {
@@ -56,7 +46,7 @@ async fn check_for_update(_args: Value) -> ToolResult {
     let state = tokio::task::spawn_blocking(|| crate::version_check::check_update_state(false))
         .await
         .expect("version_check::check_update_state never panics");
-    crate::version_check::capture_update_state(&state, crate::telemetry::UpdateCheckSource::Mcp);
+    crate::telemetry::capture_update_state(&state);
 
     let summary = if let Some(err) = &state.error {
         match &state.latest_version {
@@ -80,9 +70,6 @@ async fn check_for_update(_args: Value) -> ToolResult {
     ToolResult::text(summary).with_structured(structured)
 }
 
-/// Register the `check_for_update` tool into a freshly-built platform
-/// registry. Call site lives in `main.rs`; this keeps the per-platform
-/// `register_tools()` signature untouched.
-pub fn register_into(registry: &mut ToolRegistry) {
+pub fn register_into(registry: &mut Wire) {
     registry.register_handler(def(), check_for_update);
 }

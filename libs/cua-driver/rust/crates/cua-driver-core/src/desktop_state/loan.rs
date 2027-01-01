@@ -5,9 +5,9 @@
 //! deadline worker owns restoration, including on cancellation and unwind.
 //! No focus token comes from arguments, session labels or a preview frame.
 
-use super::machine::{isolated, unpoisoned, DesktopSnapshot, State};
+use super::machine::{initialized, isolated, unpoisoned, DesktopSnapshot, State};
 use super::{desktop, DesktopMode, DesktopState, Dispatch, Event, Window};
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -144,8 +144,17 @@ pub(super) struct Loan {
     last_input: Instant,
     ended: Instant,
     ticket: u64,
+    drag: Option<HeldDrag>,
     restore: Option<Restore>,
     release: Release,
+}
+
+/// Our own button is down for a drag in the target; see [`Dispatch::drag`].
+#[derive(Clone, Copy)]
+struct HeldDrag {
+    since: Instant,
+    /// The hard limit while the button is down.
+    until: Instant,
 }
 
 impl State {
@@ -155,6 +164,34 @@ impl State {
 }
 
 impl Loan {
+    /// The window this loan guards.
+    pub(super) fn target(&self) -> Window {
+        self.target
+    }
+
+    /// A held loan on `target`, for tests outside this module.
+    #[cfg(test)]
+    pub(super) fn holding_for_test(target: Window) -> Self {
+        let now = Instant::now();
+        Self {
+            owner: Arc::default(),
+            call: None,
+            target,
+            prior: Window::default(),
+            mode: Mode::Borrowed,
+            phase: Phase::Holding,
+            busy: false,
+            releases: 0,
+            started: now,
+            last_input: now,
+            ended: now,
+            ticket: 0,
+            drag: None,
+            restore: None,
+            release: Release::Request,
+        }
+    }
+
     fn is_of(&self, owner: &Arc<Owner>) -> bool {
         Arc::ptr_eq(owner, &self.owner)
     }
@@ -174,6 +211,9 @@ impl Loan {
             return Some(end);
         }
         (self.mode == Mode::Borrowed).then(|| {
+            if let Some(drag) = self.drag {
+                return drag.until;
+            }
             let wall = self.started + MAX_BORROW_DURATION;
             if self.phase == Phase::Acquiring || self.busy {
                 wall
@@ -181,6 +221,25 @@ impl Loan {
                 wall.min(self.last_input.max(self.ended) + MAX_IDLE_GAP)
             }
         })
+    }
+
+    /// Answers whether the drag is under way: a loan that has ended stays so.
+    fn begin_drag(&mut self, now: Instant, length: Duration) -> bool {
+        self.expire(now);
+        let holds = self.phase == Phase::Holding && self.release == Release::Request;
+        self.drag = holds.then(|| HeldDrag {
+            since: now,
+            until: now + length + MAX_BORROW_DURATION,
+        });
+        holds
+    }
+
+    /// The time the button was down does not count as borrowed, so a long drag
+    /// leaves the rest of the action the budget it had before the press.
+    fn end_drag(&mut self, now: Instant) {
+        if let Some(drag) = self.drag.take() {
+            self.started += now.saturating_duration_since(drag.since);
+        }
     }
 
     fn revoke(&mut self, why: &'static str) {
@@ -320,8 +379,11 @@ impl Loan {
             Event::Menu(w, true) if affects_target(w) => {
                 return self.revoke("target opened a menu")
             }
-            Event::Close(w) if w.id == target.id => {
+            Event::Close(w) if w.id != 0 && target.matches_notice(w) => {
                 self.release = Release::Interrupted;
+                if self.phase == Phase::Acquiring {
+                    return self.revoke("target closed");
+                }
                 return self.yield_focus();
             }
             // A cleared selection, an unassigned modal/menu or a changed
@@ -330,7 +392,13 @@ impl Loan {
             Event::Focus(w) if w == Window::default() => return,
             Event::Modal(w) | Event::Menu(w, true) if w.pid == 0 => return,
             Event::Configure(w) if w.id == target.id => return,
+            // A program can show a window of its own for what a drag carries
+            // (File Explorer does). While our button is down that is the drag
+            // itself. A dialog or menu, or a window that takes the focus,
+            // still ends the loan through its own notice.
+            Event::Open(w) if self.drag.is_some() && w.id != 0 && w.id != target.id => {}
             Event::Open(w) if affects_target(w) => return,
+            Event::Close(w) if affects_target(w) && (w.id == 0 || w.id == target.id) => return,
             Event::Focus(w) => {
                 let matches = |want: Window| {
                     (w.id == 0 || w.id == want.id)
@@ -443,18 +511,23 @@ impl Dispatch {
         self.on_loan(|loan| (loan.mode, loan.target))
     }
 
-    /// True when an enclosing worker in this dispatch is actively holding a
-    /// validated foreground guard on `target_id` (e.g. an element-focus click
-    /// fallback running inside an already-guarded foreground keyboard call).
-    pub fn has_active_foreground_worker(&self, target_id: u64) -> bool {
-        let holds = |loan: &mut Loan| {
-            loan.busy
-                && loan.phase == Phase::Holding
-                && loan.mode != Mode::Background
-                && loan.target.id == target_id
-        };
-        let owner = self.owner.as_ref();
-        owner.and_then(|owner| owner.with_loan(holds)) == Some(true)
+    pub(crate) fn yield_foreground_unless(&self, next: Option<Window>) {
+        self.on_loan(|loan| {
+            if loan.mode != Mode::Background && Some(loan.target) != next {
+                loan.yield_focus();
+                desktop().notify();
+            }
+        });
+    }
+
+    /// A drag of `length` is about to press the button. Until the returned
+    /// guard drops, the loan lasts as long as the drag does, and a window that
+    /// the target opens for what it carries does not end it. Every other
+    /// interruption still does. Take it before the press is admitted, and drop
+    /// it once the button is up.
+    pub fn drag(&self, length: Duration) -> DragHold {
+        let begun = self.on_loan(|loan| loan.begin_drag(Instant::now(), length));
+        DragHold(self.owner.clone().filter(|_| begun == Some(true)))
     }
 
     /// Check cancellation without extending the native input idle deadline.
@@ -465,7 +538,8 @@ impl Dispatch {
             .map_or(Ok(()), |owner| owner.check(self.mode))
     }
 
-    fn stopped(&self) -> Option<&'static str> {
+    /// A latched interruption, read without taking the desktop lock.
+    pub fn stopped(&self) -> Option<&'static str> {
         self.owner.as_ref()?.stopped.get().copied()
     }
 
@@ -475,7 +549,15 @@ impl Dispatch {
         if self.stopped().is_some() {
             return Instant::now().min(deadline);
         }
-        let end = self.on_loan(|loan| loan.deadline()).flatten();
+        let end = self
+            .on_loan(|loan| {
+                if loan.busy && loan.release == Release::Interrupted {
+                    Some(Instant::now())
+                } else {
+                    loan.deadline()
+                }
+            })
+            .flatten();
         end.map_or(deadline, |end| end.min(deadline))
     }
 
@@ -567,6 +649,19 @@ fn self_activated(
         && allowed(front)
         && seen.menu.is_none()
         && seen.focus.is_some_and(|w| allowed(w.id))
+}
+
+/// A drag's button is down; see [`Dispatch::drag`].
+#[must_use]
+pub struct DragHold(Option<Arc<Owner>>);
+impl Drop for DragHold {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.0 {
+            owner.with_loan(|loan| loan.end_drag(Instant::now()));
+            // The deadline can be nearer again than the one the timer awaits.
+            desktop().changed.notify_all();
+        }
+    }
 }
 
 #[must_use]
@@ -679,6 +774,7 @@ impl Worker {
                 last_input: now,
                 ended: now,
                 ticket,
+                drag: None,
                 restore: Some(Box::new(restore)),
                 release: Release::Request,
             });
@@ -816,11 +912,19 @@ impl Drop for Worker {
     }
 }
 
-/// A successor that just acquired the lane wins over a passive handback,
+/// A successor that just acquired the lane cancels any queued background
+/// observation (even before isolation begins) and wins over a passive handback,
 /// whether it will borrow focus again or leave the target in front.
 pub(crate) fn acquired() {
-    if let Some(desktop) = isolated() {
-        desktop.supersede();
+    acquired_on(initialized());
+}
+
+pub(super) fn acquired_on(desktop: Option<&DesktopState>) {
+    if let Some(desktop) = desktop {
+        desktop.cancel_pending_observe();
+        if desktop.is_isolated() {
+            desktop.supersede();
+        }
     }
 }
 
@@ -1034,7 +1138,11 @@ mod tests {
         // Even a detached child explicitly opting back into background
         // delivery cannot create a new loan after its request has finished.
         dispatch
-            .for_tool("click", &serde_json::json!({"delivery_mode":"background"}))
+            .for_session_tool(
+                "click",
+                Some(crate::action_record::RequestedDelivery::Background),
+                "test",
+            )
             .run(|| {
                 assert!(
                     Worker::begin(TARGET, PRIOR, Mode::Background, |_| panic!("no loan")).is_err()
@@ -1044,18 +1152,23 @@ mod tests {
 
     #[tokio::test]
     async fn host_and_tool_mode_propagate_to_native_workers_without_leaking() {
-        let args = serde_json::json!({"delivery_mode":"foreground"});
+        let delivery = Some(crate::action_record::RequestedDelivery::Foreground);
         assert_eq!(
-            Dispatch::current().for_tool("click", &args).mode,
+            Dispatch::current()
+                .for_session_tool("click", delivery, "test")
+                .mode,
             DesktopMode::Background
         );
         DesktopMode::Foreground
             .scope(async {
-                let direct = Dispatch::current().for_tool("click", &args);
+                let direct = Dispatch::current().for_session_tool("click", delivery, "test");
                 assert_eq!(direct.mode, DesktopMode::Foreground);
                 assert!(spawn_blocking(DesktopMode::foreground).await.unwrap());
-                let isolated =
-                    direct.for_tool("click", &serde_json::json!({"delivery_mode":"background"}));
+                let isolated = direct.for_session_tool(
+                    "click",
+                    Some(crate::action_record::RequestedDelivery::Background),
+                    "test",
+                );
                 assert_eq!(isolated.mode, DesktopMode::Background);
                 isolated
                     .scope(async {
@@ -1082,18 +1195,18 @@ mod tests {
     fn foreground_cursor_is_scoped_to_a_live_opt_in() {
         use crate::agent_cursor::{forget_input_origin, overlay_suppressed, set_explicit_cursor};
         let key = "test.explicit.foreground.cursor";
-        let args = serde_json::json!({"_session_id":key});
+        let args = serde_json::json!({"session":key});
         let visible = || {
             Dispatch {
                 mode: DesktopMode::Foreground,
                 ..Default::default()
             }
-            .for_tool("click", &args)
+            .for_session_tool("click", None, key)
             .run(|| {
                 use cua_driver_contract::Platform::{Linux, Macos, Windows};
                 let visible = !overlay_suppressed(key);
                 for platform in [Linux, Macos, Windows] {
-                    let id = crate::call::Call::parse(&args).cursor_key(platform);
+                    let id = crate::command::Call::parse(&args).cursor_key(platform);
                     assert_eq!(id, if visible { key } else { "" });
                 }
                 visible
@@ -1123,6 +1236,7 @@ mod tests {
             last_input: start,
             ended: start,
             ticket: 0,
+            drag: None,
             restore: None,
             release: Release::Request,
         }
@@ -1155,6 +1269,124 @@ mod tests {
         assert_eq!(acquiring.phase, Phase::Acquiring);
         acquiring.expire(start + MAX_BORROW_DURATION);
         assert_eq!(acquiring.phase, Phase::Draining);
+    }
+
+    /// A window `TARGET`'s program opens for what a drag carries.
+    const PICTURE: Window = Window { id: 104, pid: 10 };
+
+    fn dragging(start: Instant, length: Duration) -> Loan {
+        let mut held = loan(start);
+        held.busy = true;
+        assert!(held.begin_drag(start, length));
+        held
+    }
+
+    #[test]
+    fn a_drag_survives_the_window_its_own_program_opens_for_it() {
+        let start = Instant::now();
+        // Without a drag, a new window of the target still needs fresh proof.
+        let mut held = loan(start);
+        held.observe(Event::Open(PICTURE), 1);
+        assert_eq!(held.ticket, 0);
+
+        let mut held = dragging(start, Duration::from_millis(500));
+        let shown = [
+            Event::Open(PICTURE),
+            Event::Configure(PICTURE),
+            Event::Close(PICTURE),
+        ];
+        for (event, epoch) in shown.into_iter().zip(1..) {
+            held.observe(event, epoch);
+            assert_eq!(held.ticket, epoch, "{event:?}");
+        }
+        assert_eq!(held.phase, Phase::Holding);
+        assert!(held.owner.stopped.get().is_none());
+
+        // Once the button is up, the next window is news again.
+        held.end_drag(start);
+        held.observe(Event::Open(PICTURE), 4);
+        assert_eq!(held.ticket, 3);
+    }
+
+    #[test]
+    fn a_drag_is_still_cut_by_every_real_interruption() {
+        let start = Instant::now();
+        let length = Duration::from_millis(500);
+        for event in [
+            Event::Focus(PRIOR),
+            Event::Focus(PICTURE),
+            Event::Focus(Window { id: 99, pid: 99 }),
+            Event::Modal(TARGET),
+            Event::Modal(PICTURE),
+            Event::Menu(TARGET, true),
+            Event::Menu(PICTURE, true),
+            Event::Close(TARGET),
+            Event::Disconnected,
+        ] {
+            let mut held = dragging(start, length);
+            held.observe(event, 1);
+            assert_eq!(held.phase, Phase::Draining, "{event:?}");
+            assert_eq!(held.ticket, 0, "{event:?}");
+        }
+        // An unidentified or reopened window proves nothing about the target.
+        for event in [
+            Event::Open(TARGET),
+            Event::Open(Window { id: 0, ..TARGET }),
+            Event::Configure(TARGET),
+            Event::Focus(Window::default()),
+            Event::Menu(Window::default(), true),
+        ] {
+            let mut held = dragging(start, length);
+            held.observe(event, 1);
+            assert_eq!(held.ticket, 0, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_extends_the_wall_by_its_own_length_only() {
+        let start = Instant::now();
+        let length = Duration::from_secs(5);
+        let mut held = dragging(start, length);
+        held.expire(start + length);
+        assert_eq!(held.phase, Phase::Holding);
+        held.expire(start + length + MAX_BORROW_DURATION);
+        assert_eq!(held.phase, Phase::Draining);
+        assert_eq!(
+            held.owner.stopped.get().copied(),
+            Some("borrowed focus expired")
+        );
+
+        // The rest of the action keeps the budget it had before the press.
+        let spent = Duration::from_millis(700);
+        let mut held = loan(start);
+        held.busy = true;
+        assert!(held.begin_drag(start + spent, length));
+        held.end_drag(start + spent + length);
+        let end = start + length + MAX_BORROW_DURATION;
+        assert_eq!(held.deadline(), Some(end));
+        held.expire(end - Duration::from_nanos(1));
+        assert_eq!(held.phase, Phase::Holding);
+        held.expire(end);
+        assert_eq!(held.phase, Phase::Draining);
+    }
+
+    #[test]
+    fn a_drag_never_revives_a_loan_that_has_ended() {
+        let start = Instant::now();
+        let length = Duration::from_secs(5);
+        let mut expired = loan(start);
+        expired.busy = true;
+        assert!(!expired.begin_drag(start + MAX_BORROW_DURATION, length));
+        assert_eq!(expired.phase, Phase::Draining);
+        let mut cut = loan(start);
+        cut.observe(Event::Focus(PRIOR), 1);
+        assert!(!cut.begin_drag(start, length));
+        let mut acquiring = loan(start);
+        acquiring.phase = Phase::Acquiring;
+        assert!(!acquiring.begin_drag(start, length));
+        for held in [expired, cut, acquiring] {
+            assert!(held.drag.is_none());
+        }
     }
 
     #[test]
@@ -1190,6 +1422,106 @@ mod tests {
         held.expire(Instant::now() + MAX_BORROW_DURATION);
         assert!(owner.stopped.get().is_none());
         assert!(held.watch_handback(&hub.lock(), 0, Box::new(|_| Ok(()))));
+    }
+
+    #[test]
+    fn close_matching_requires_nonzero_id_and_compatible_pid() {
+        let unrelated = Window { pid: 99, id: 100 };
+        let third = Window { pid: 99, id: 101 };
+        let zero_id_other = Window { pid: 99, id: 0 };
+        let zero_id_same = Window { id: 0, ..TARGET };
+        let mismatched_pid = Window { pid: 99, ..TARGET };
+
+        for target in [TARGET, Window { id: 0, ..TARGET }] {
+            for close in [unrelated, zero_id_other, zero_id_same, mismatched_pid] {
+                let mut held = loan(Instant::now());
+                held.target = target;
+                held.observe(Event::Close(close), 1);
+                assert_eq!(held.phase, Phase::Holding, "{target:?} vs {close:?}");
+                assert_eq!(held.release, Release::Request, "{target:?} vs {close:?}");
+                if close == zero_id_same || (close == mismatched_pid && target.id != 0) {
+                    assert_eq!(held.ticket, 0, "{target:?} vs {close:?}");
+                } else {
+                    assert_eq!(held.ticket, 1, "{target:?} vs {close:?}");
+                }
+                assert!(
+                    held.owner.stopped.get().is_none(),
+                    "{target:?} vs {close:?}"
+                );
+            }
+        }
+
+        // An unrelated close leaves the loan intact so a later focus move still revokes.
+        let mut held = loan(Instant::now());
+        held.observe(Event::Close(unrelated), 1);
+        assert_eq!(held.phase, Phase::Holding);
+        held.observe(Event::Focus(third), 2);
+        assert_eq!(held.phase, Phase::Draining);
+        assert!(held.owner.stopped.get().is_some());
+
+        // A zero-ID close on target.pid clears cached focus without advancing
+        // the ticket, and a later matching focus cannot repair it.
+        let hub = DesktopState::default();
+        hub.publish(Event::Focus(TARGET));
+        let mut held = loan(Instant::now());
+        held.ticket = 1;
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Close(zero_id_same));
+        let snap = hub.snapshot();
+        assert_eq!(snap.focus, None);
+        assert_eq!(snap.epoch, 2);
+        assert_eq!(hub.lock().loan.as_ref().unwrap().ticket, 1);
+        hub.publish(Event::Focus(TARGET));
+        assert_eq!(hub.snapshot().epoch, 3);
+        assert_eq!(hub.lock().loan.as_ref().unwrap().ticket, 1);
+
+        // A sibling nonzero-ID close on target.pid preserves cached focus and
+        // advances the ticket so Dispatch::permit does not revoke the loan.
+        let sibling = Window {
+            id: TARGET.id + 1,
+            pid: TARGET.pid,
+        };
+        let hub = DesktopState::default();
+        hub.publish(Event::Focus(TARGET));
+        let mut held = loan(Instant::now());
+        held.ticket = 1;
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Close(sibling));
+        let snap = hub.snapshot();
+        assert_eq!(snap.focus, Some(TARGET));
+        assert_eq!(snap.epoch, 2);
+        {
+            let state = hub.lock();
+            let held = state.loan.as_ref().unwrap();
+            assert_eq!(held.phase, Phase::Holding);
+            assert_eq!(held.release, Release::Request);
+            assert_eq!(held.ticket, 2);
+            assert!(held.owner.stopped.get().is_none());
+        }
+
+        // Missing PID on a matching nonzero id still interrupts a held loan,
+        // and immediately revokes an acquiring loan without advancing ticket.
+        let missing_pid = Window { pid: 0, ..TARGET };
+        let mut held = loan(Instant::now());
+        held.observe(Event::Close(missing_pid), 1);
+        assert_eq!(held.phase, Phase::Draining);
+        assert_eq!(held.release, Release::Interrupted);
+        assert_eq!(held.ticket, 0);
+        assert!(held.owner.stopped.get().is_none());
+
+        for close in [TARGET, missing_pid] {
+            let mut acquiring = loan(Instant::now());
+            acquiring.phase = Phase::Acquiring;
+            acquiring.observe(Event::Close(close), 1);
+            assert_eq!(acquiring.phase, Phase::Draining, "{close:?}");
+            assert_eq!(acquiring.release, Release::Interrupted, "{close:?}");
+            assert_eq!(acquiring.ticket, 0, "{close:?}");
+            assert_eq!(
+                acquiring.owner.stopped.get().copied(),
+                Some("target closed"),
+                "{close:?}"
+            );
+        }
     }
 
     #[test]
@@ -1525,6 +1857,56 @@ mod tests {
         .await
         .unwrap();
 
+        // A drag past the wall whose target shows a window for what it
+        // carries. Admission holds to the end, and the action after it too.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            worker
+                .run(|| {
+                    let dispatch = Dispatch::current();
+                    let started = Instant::now();
+                    let length = MAX_BORROW_DURATION + Duration::from_millis(200);
+                    let held = dispatch.drag(length);
+                    dispatch.admit()?;
+                    desktop().publish(Event::Open(PICTURE));
+                    while started.elapsed() < length {
+                        dispatch.admit()?;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    drop(held);
+                    desktop().publish(Event::Close(PICTURE));
+                    dispatch.admit()
+                })
+                .expect("the drag was cut short");
+            // The user takes another window while the button is down.
+            let error = worker
+                .run(|| {
+                    let dispatch = Dispatch::current();
+                    let _held = dispatch.drag(Duration::from_secs(5));
+                    dispatch.admit()?;
+                    desktop().publish(Event::Focus(PRIOR));
+                    dispatch.admit()
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains(FOCUS_MOVED), "{error:#}");
+        })
+        .await
+        .unwrap();
+
+        // So does a request that is cancelled.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            let dispatch = Dispatch::current();
+            let _held = dispatch.drag(Duration::from_secs(5));
+            dispatch.admit().unwrap();
+            dispatch.interrupt("request ended");
+            assert!(dispatch.admit().is_err());
+        })
+        .await
+        .unwrap();
+
         let restored = Arc::new(AtomicBool::new(false));
         let flag = restored.clone();
         let (send, recv) = oneshot::channel();
@@ -1600,6 +1982,145 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(error.to_string(), "input interrupted: target closed");
+        })
+        .await
+        .unwrap();
+
+        // Holding + busy + Close: check() called before worker.checked() reports "target closed",
+        // and limit() short-circuits immediately while the worker is still active.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            assert!(desktop()
+                .lock()
+                .loan
+                .as_ref()
+                .unwrap()
+                .owner
+                .stopped
+                .get()
+                .is_none());
+            let far = Instant::now() + Duration::from_secs(10);
+            let limit = Dispatch::current().limit(far);
+            assert!(limit < far && limit <= Instant::now());
+            let err = Dispatch::current().check().unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            let err = worker.checked(desktop().snapshot().epoch).unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        // Holding + busy + Close: admit() and worker.run() report "target closed".
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            let err = Dispatch::current().admit().unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            let err = worker
+                .run(|| -> Result<()> { panic!("body ran") })
+                .unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        // Acquiring + Close immediately latches owner.stopped and short-circuits limit().
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            assert_eq!(
+                desktop()
+                    .lock()
+                    .loan
+                    .as_ref()
+                    .unwrap()
+                    .owner
+                    .stopped
+                    .get()
+                    .copied(),
+                Some("target closed")
+            );
+            let far = Instant::now() + Duration::from_secs(10);
+            let limit = Dispatch::current().limit(far);
+            assert!(limit < far && limit <= Instant::now());
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        // Holding + busy + Close followed by drop(worker) without check/admit
+        // leaves the request alive for the next target.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            assert!(desktop()
+                .lock()
+                .loan
+                .as_ref()
+                .unwrap()
+                .owner
+                .stopped
+                .get()
+                .is_none());
+            drop(worker);
+            Dispatch::current().prepare(other, false).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        // prepare(other, true) drains a Borrowed loan whose watch_handback armed
+        // mid-request after Close.
+        let (tx, rx) = oneshot::channel();
+        request(async {
+            let worker =
+                Worker::begin_with_modal_guard(TARGET, PRIOR, Mode::Borrowed, move |release| {
+                    desktop().publish(Event::Focus(PRIOR));
+                    tx.send(release).unwrap();
+                    Ok(Some(Box::new(|_| panic!("drained handback check ran"))))
+                })
+                .unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            drop(worker);
+            desktop().publish(Event::Close(TARGET));
+            let release = tokio::time::timeout(Duration::from_secs(1), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(release, Release::Interrupted);
+            loop {
+                let notified = desktop().wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let phase = desktop().lock().loan.as_ref().map(|l| l.phase);
+                if matches!(phase, Some(Phase::Watching(_))) {
+                    break;
+                }
+                assert!(
+                    phase.is_some(),
+                    "expected handback guard to arm before draining"
+                );
+                tokio::time::timeout(Duration::from_secs(1), notified)
+                    .await
+                    .unwrap();
+            }
+            Dispatch::current().prepare(other, true).await.unwrap();
+            assert!(desktop().lock().loan.is_none());
+            assert!(Dispatch::current().check().is_ok());
         })
         .await
         .unwrap();

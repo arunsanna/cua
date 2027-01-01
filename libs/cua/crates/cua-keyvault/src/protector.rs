@@ -228,7 +228,7 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 impl RecoveryKey {
     /// A fresh recovery key.
     pub fn generate() -> Result<Self> {
-        let key = crypto::random_bytes::<20>()?;
+        let key = Zeroizing::new(crypto::random_bytes::<20>()?);
         Ok(Self::from_raw(&key))
     }
 
@@ -256,13 +256,13 @@ impl RecoveryKey {
         Self(Zeroizing::new(out))
     }
 
-    /// Parses user input (case-insensitive, dashes and spaces ignored,
+    /// Parses user input (case-insensitive, dashes and white space ignored,
     /// O/I/L read as 0/1/1). Rejects typos via the checksum.
     pub fn parse(input: &str) -> Result<Self> {
         let mut acc: u64 = 0;
         let mut bits = 0;
         let mut bytes = Zeroizing::new(Vec::with_capacity(25));
-        for c in input.chars().filter(|c| !matches!(c, '-' | ' ')) {
+        for c in input.chars().filter(|c| *c != '-' && !c.is_whitespace()) {
             let c = match c.to_ascii_uppercase() {
                 'O' => '0',
                 'I' | 'L' => '1',
@@ -282,8 +282,8 @@ impl RecoveryKey {
         if bytes.len() != 25 {
             return Err(Error::WrongCredential);
         }
-        let key: [u8; 20] = bytes[..20].try_into().expect("20 bytes");
-        if !crypto::ct_eq(&crypto::sha256(&key)[..5], &bytes[20..]) {
+        let key = Zeroizing::new(<[u8; 20]>::try_from(&bytes[..20]).expect("20 bytes"));
+        if !crypto::ct_eq(&crypto::sha256(&*key)[..5], &bytes[20..]) {
             return Err(Error::WrongCredential);
         }
         Ok(Self::from_raw(&key))
@@ -752,6 +752,9 @@ mod tests {
         assert_eq!(s.matches('-').count(), 7);
         let back = RecoveryKey::parse(&s.to_lowercase().replace('-', " ")).unwrap();
         assert_eq!(back.reveal(), s);
+        // Pasted from a file, or wrapped onto two lines.
+        let pasted = format!("{}\r\n{}\t\n", &s[..24], &s[24..]);
+        assert_eq!(RecoveryKey::parse(&pasted).unwrap().reveal(), s);
         let mut typo: Vec<char> = s.chars().collect();
         typo[3] = if typo[3] == 'A' { 'B' } else { 'A' };
         assert!(RecoveryKey::parse(&typo.into_iter().collect::<String>()).is_err());

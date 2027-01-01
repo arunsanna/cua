@@ -17,6 +17,7 @@ import { validate, type Schema } from "../../cua-spaces-web/src/bridge/contracts
 import { OP_SHAPES, SHAPE_DEFS } from "../../cua-spaces-web/src/bridge/contracts/shapes";
 import type { OpArgs, OpName } from "../../cua-spaces-web/src/bridge/protocol";
 import { createBridge, type Bridge } from "../src/bridge";
+import { fileOffers } from "../src/bridge/files";
 import type { BridgeEvent } from "../src/bridge/host";
 import { AppModel } from "../src/model/app-model";
 import { feedNotch } from "../src/notch-feed";
@@ -549,6 +550,7 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
           setKeyvault: (label, signedIn) => void sent.push([label, signedIn]),
           setPinned: () => {},
           setActivity: () => {},
+          dropThumbnail: () => {},
         },
         model,
       );
@@ -667,6 +669,7 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
     describe("plan and run", () => {
       const choose = async (id = "slack") => {
         await call("teleport.catalog", { spaceId: aurora });
+        fileOffers(model).offer(["/tmp/a.txt"]);
         return (await call("teleport.plan", {
           spaceId: aurora,
           entry: { id },
@@ -690,8 +693,8 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
           scope: undefined,
           launch: true,
         });
-        expect(cache.plan(aurora)?.json).toBe(plan.json);
         expect(cache.planCount).toBe(1);
+        expect(cache.takePlan(aurora, plan.json)?.json).toBe(plan.json);
       });
 
       it("maps the move words, and the app alone for anything else", async () => {
@@ -721,7 +724,7 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
         expect(cache.planCount).toBe(1);
         // The earlier plan is not the one the host holds.
         expect(await code("teleport.run", { spaceId: aurora, plan: { json: first.json }, consent: { approved: true }, runId: "r" })).toBe("not_found");
-        expect(cache.plan(aurora)?.json).toBe(second.json);
+        expect(cache.takePlan(aurora, second.json)?.json).toBe(second.json);
       });
 
       it("runs the plan: progress as teleport.progress events, then the report, and the plan is spent", async () => {

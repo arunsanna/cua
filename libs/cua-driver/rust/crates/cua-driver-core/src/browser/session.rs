@@ -12,18 +12,15 @@
 
 use super::cdp::{self, CdpConnection, CdpError, DIAL_TIMEOUT};
 use super::platform::*;
-use crate::authorization::{
-    authorize_tool_call_with_context, grant_covers_product, has_any_active_grant,
-    register_scoped_grant_change_hook, ModeBehavior, PermissionMode, RiskClass,
-    ENFORCEMENT_ADAPTERS,
-};
 #[cfg(test)]
-use crate::consent::ProtectedConsentProvider;
-use crate::consent::{ApprovalBroker, ProtectedResourceOwnershipStore};
-use crate::protocol::ToolResult;
-use crate::session::{episode_status, EpisodeStatus, HookRegistration};
-use crate::session_manifest::SessionManifest;
-use crate::tool::current_dispatch_authorization_context;
+use crate::wire::ProtectedConsentProvider;
+use crate::{
+    protocol::ToolResult,
+    restrictions::{
+        grant_covers_product, has_any_active_grant, register_scoped_grant_change_hook, Decision,
+        HookRegistration, PermissionMode, Restrictions,
+    },
+};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -143,6 +140,10 @@ fn gone(pid: i64) -> BrowserRefusal {
 pub(super) struct Caller {
     pub session: String,
     pub transport: Option<String>,
+    pub mode: PermissionMode,
+    pub restrictions: Restrictions,
+    pub approved: bool,
+    pub host: bool,
 }
 
 /// How a session may use a browser it is connected to.
@@ -170,12 +171,7 @@ type GrantHookGuard = HookRegistration;
 #[cfg(test)]
 enum GrantHookGuard {
     Global(#[allow(dead_code)] HookRegistration),
-    Local(#[allow(dead_code)] crate::authorization::TestGrantHookGuard),
-}
-
-enum ExistingProfileAuth {
-    Allowed(ExistingProfileAuthSource),
-    AskHost(PermissionMode),
+    Local(#[allow(dead_code)] crate::restrictions::TestGrantHookGuard),
 }
 
 /// One caller's connection to one browser. Dropping it closes the socket
@@ -190,7 +186,8 @@ struct BrowserSession {
     auth_source: ExistingProfileAuthSource,
     cdp: Arc<CdpConnection>,
     windows: Vec<Arc<Window>>,
-    child: Option<(Launched, ProcessFingerprint)>,
+    // Holds the browser open and closes it on eviction.
+    _child: Option<(Launched, ProcessFingerprint)>,
 }
 
 /// A native window and the browser tabs in it.
@@ -228,27 +225,19 @@ impl BrowserSession {
 
     /// A transport may outlive or precede the public session it carried.
     fn ends_with(&self, ended: &str) -> bool {
-        let live = |session: &str| {
-            let status = episode_status(session);
-            matches!(status, EpisodeStatus::Live(_) | EpisodeStatus::Ending(_))
-        };
         self.owners[0] == ended
-            || self.owners[1..].iter().any(|owner| owner == ended) && !live(&self.owners[0])
     }
 }
 
 pub struct BrowserEngine {
     pub(super) platform: Arc<dyn BrowserPlatform>,
-    broker: Arc<ApprovalBroker>,
-    owned: Arc<ProtectedResourceOwnershipStore>,
     sessions: Mutex<Vec<BrowserSession>>,
     /// Sessions that want the same browser share one connection, and so one
     /// prompt.
     dialing: tokio::sync::Mutex<()>,
-    session_end: OnceLock<HookRegistration>,
     grant_change: OnceLock<GrantHookGuard>,
     #[cfg(test)]
-    grants: Option<Arc<crate::authorization::TestGrantRegistry>>,
+    grants: Option<Arc<crate::restrictions::TestGrantRegistry>>,
 }
 
 /// What `browser_prepare` was asked for.
@@ -275,55 +264,33 @@ pub(super) enum Prepared {
 type Ready = (Prepared, Option<Arc<Window>>);
 
 impl BrowserEngine {
-    pub fn new_with_runtime_services(
-        platform: Arc<dyn BrowserPlatform>,
-        broker: Arc<ApprovalBroker>,
-        owned: Arc<ProtectedResourceOwnershipStore>,
-    ) -> Arc<Self> {
+    pub fn new(platform: Arc<dyn BrowserPlatform>) -> Arc<Self> {
         Self::new_inner(
             platform,
-            broker,
-            owned,
             #[cfg(test)]
             None,
         )
     }
-
     #[cfg(test)]
     pub(super) fn new_with_grants(
         platform: Arc<dyn BrowserPlatform>,
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
-        grants: Arc<crate::authorization::TestGrantRegistry>,
+        _provider: Option<Arc<dyn ProtectedConsentProvider>>,
+        grants: Arc<crate::restrictions::TestGrantRegistry>,
     ) -> Arc<Self> {
-        let broker = Arc::new(ApprovalBroker::new(provider));
-        Self::new_inner(platform, broker, Arc::default(), Some(grants))
+        Self::new_inner(platform, Some(grants))
     }
-
     fn new_inner(
         platform: Arc<dyn BrowserPlatform>,
-        broker: Arc<ApprovalBroker>,
-        owned: Arc<ProtectedResourceOwnershipStore>,
-        #[cfg(test)] grants: Option<Arc<crate::authorization::TestGrantRegistry>>,
+        #[cfg(test)] grants: Option<Arc<crate::restrictions::TestGrantRegistry>>,
     ) -> Arc<Self> {
         let engine = Arc::new(Self {
             platform,
-            broker,
-            owned,
             sessions: Default::default(),
             dialing: Default::default(),
-            session_end: OnceLock::new(),
             grant_change: OnceLock::new(),
             #[cfg(test)]
             grants: grants.clone(),
         });
-        let weak = Arc::downgrade(&engine);
-        let hook = crate::session::register_scoped_session_end_hook(move |session| {
-            if let Some(engine) = weak.upgrade() {
-                engine.end_session(session);
-            }
-        });
-        let _ = engine.session_end.set(hook);
-
         let weak_grants = Arc::downgrade(&engine);
         let on_grant_change = move || {
             if let Some(engine) = weak_grants.upgrade() {
@@ -392,7 +359,7 @@ impl BrowserEngine {
         drop(evicted);
     }
 
-    fn end_session(&self, ended: &str) {
+    pub(crate) fn end_session(&self, ended: &str) {
         let mut sessions = self.sessions.lock().unwrap();
         let over = |session: &mut BrowserSession| session.ends_with(ended);
         let over: Vec<_> = sessions.extract_if(.., over).collect();
@@ -401,13 +368,7 @@ impl BrowserEngine {
         }
         // Ending a browser takes a moment, so others need not wait for it.
         drop(sessions);
-        for session in over {
-            if let Some((_, process)) = &session.child {
-                for owner in &session.owners {
-                    self.owned.remove_process(owner, process);
-                }
-            }
-        }
+        drop(over);
     }
 
     /// The caller's connection to `pid`, or `None` while it is detached.
@@ -456,11 +417,6 @@ impl BrowserEngine {
     ) {
         let mut owners = vec![caller.session.clone()];
         owners.extend(caller.transport.clone().filter(|t| *t != caller.session));
-        if let Some((_, process)) = &child {
-            for owner in &owners {
-                self.owned.mark_driver_owned_process(owner, process.clone());
-            }
-        }
         self.sessions.lock().unwrap().push(BrowserSession {
             owners,
             pid,
@@ -470,7 +426,7 @@ impl BrowserEngine {
             auth_source,
             cdp,
             windows: Vec::new(),
-            child,
+            _child: child,
         });
     }
 
@@ -508,7 +464,7 @@ impl BrowserEngine {
                     auth_source,
                     cdp,
                     windows: Vec::new(),
-                    child: None,
+                    _child: None,
                 });
             } else {
                 rejected_cdp = Some(cdp);
@@ -529,6 +485,10 @@ impl BrowserEngine {
         let caller = Caller {
             session: session.to_owned(),
             transport: None,
+            mode: PermissionMode::Standard,
+            restrictions: Default::default(),
+            approved: false,
+            host: false,
         };
         let connected = self.connected(&caller, pid);
         connected.is_some_and(|(_, access)| access == EndpointAccessClass::DriverOwned)
@@ -599,7 +559,6 @@ impl BrowserEngine {
                  to a running one",
             )
         })?;
-        authorize_isolated(&profile)?;
         let installed = || {
             self.platform
                 .executables()
@@ -651,45 +610,17 @@ impl BrowserEngine {
     ) -> Refused<Ready> {
         // Step 1 (pre-process-probe): check whether any grant or host exists so
         // nonexistent PIDs keep returning the standard ungranted refusal.
-        let _ = self.authorize_existing(pid, window_id, None)?;
+        let _ = self.authorize_existing(caller, None)?;
         let process = self.cdp_process(pid).await?;
         let product = process.classification.product_kind;
         // Step 2 (post-process-probe): verify the resolved browser product is covered.
-        let auth = self.authorize_existing(pid, window_id, Some(product))?;
+        let auth_source = self.authorize_existing(caller, Some(product))?;
         self.native_window(pid, window_id).await?;
         if self.connected(caller, pid).is_some() {
             let window = self.ready_window(caller, pid, window_id).await;
             return Ok((Prepared::Attached, window));
         }
-        let url = self.endpoint(pid, &process).await?;
-        let url = url.ok_or_else(|| remote_debugging_off(&process.classification))?;
-        // A browser started with a debugging port accepts connections as they
-        // come. One whose person turned debugging on asks about each.
-        let debugged = |arg: &String| arg.starts_with("--remote-debugging-port");
-        let prompts = !process.args.iter().any(debugged) && self.shared(&url).is_none();
-        if prompts && !foreground && self.platform.prompt_activates(pid) {
-            return Err(prompt_needs_foreground(pid));
-        }
-        let auth_source = match auth {
-            ExistingProfileAuth::Allowed(source) => source,
-            ExistingProfileAuth::AskHost(mode) => {
-                let consent = self.broker.request(
-                    mode,
-                    "browser_prepare.existing_profile",
-                    RiskClass::R2,
-                    caller.session.clone(),
-                    caller.transport.clone().unwrap_or(caller.session.clone()),
-                    json!({"pid":pid, "window_id":window_id, "browser_product":product}),
-                    format!("Attach Cua Driver to {product:?} window {window_id} using its logged-in profile"),
-                );
-                self.broker.approve(&consent).await.map_err(|error| {
-                    let message =
-                        format!("existing-profile authorization was not granted: {error}");
-                    refuse(Code::BrowserConsentRequired, message)
-                })?;
-                ExistingProfileAuthSource::ApprovalHost
-            }
-        };
+        let (url, prompts) = self.existing_endpoint(pid, &process, foreground).await?;
         let limit = if prompts {
             PROMPT_TIMEOUT
         } else {
@@ -763,46 +694,62 @@ impl BrowserEngine {
         if self.owns_browser(&caller.session, pid) {
             return false;
         }
-        let context = current_dispatch_authorization_context();
-        let mut adapters = ENFORCEMENT_ADAPTERS.iter();
-        let observation = adapters.find(|adapter| adapter.id == "private_observation");
-        let asks = observation
-            .zip(context.as_ref())
-            .is_some_and(|(adapter, context)| {
-                let behavior = adapter.profile_behavior.for_mode(context.mode());
-                matches!(behavior, ModeBehavior::RequireGrant | ModeBehavior::Deny)
-            });
-        let manifest = context.as_ref().and_then(|c| c.capability_manifest());
-        asks || manifest.is_none() && self.broker.provider_id().is_some()
+        caller.host && !caller.restrictions.bounded() && caller.mode == PermissionMode::Standard
+            || caller
+                .restrictions
+                .decision("get_browser_state", &json!({"pid":pid}))
+                == Decision::Ask
     }
-
+    pub(crate) async fn needs_approval(
+        &self,
+        pid: i64,
+        window: u64,
+        foreground: bool,
+    ) -> Refused<bool> {
+        let process = self.cdp_process(pid).await?;
+        if self.grant_covers_product(
+            "existing_profile",
+            Some(process.classification.product_kind),
+        ) {
+            return Ok(false);
+        }
+        self.native_window(pid, window).await?;
+        self.existing_endpoint(pid, &process, foreground).await?;
+        Ok(true)
+    }
+    async fn existing_endpoint(
+        &self,
+        pid: i64,
+        process: &BrowserProcess,
+        foreground: bool,
+    ) -> Refused<(String, bool)> {
+        let url = self
+            .endpoint(pid, process)
+            .await?
+            .ok_or_else(|| remote_debugging_off(&process.classification))?;
+        let prompts = !process
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--remote-debugging-port"))
+            && self.shared(&url).is_none();
+        if prompts && !foreground && self.platform.prompt_activates(pid) {
+            return Err(prompt_needs_foreground(pid));
+        }
+        Ok((url, prompts))
+    }
     /// Whether policy and manifest let `get_browser_state` show this window.
     async fn may_show(&self, caller: &Caller, pid: i64, window_id: u64) -> bool {
         let tool = "get_browser_state";
         let args = json!({"pid":pid, "window_id":window_id, "session":caller.session});
-        let Some(context) = current_dispatch_authorization_context() else {
-            return crate::policy::authorize_tool_call(tool, &args).is_ok();
-        };
-        if authorize_tool_call_with_context(tool, &args, &context).is_err() {
-            return false;
-        }
-        let Some(manifest) = context.capability_manifest() else {
-            return true;
-        };
-        let mut window = json!({"kind":"window", "pid":pid, "window_id":window_id});
-        let allows = |window: &Value| {
-            let allowed = manifest.authorize_protected_resource("private_observation", window);
-            allowed.is_ok()
-        };
-        if allows(&window) {
-            return true;
-        }
-        // The manifest may name the application instead of the window.
-        let Some(process) = self.platform.process_fingerprint(pid).await else {
-            return false;
-        };
-        window["fingerprint"] = json!(process);
-        allows(&window)
+        let process = self.platform.process_fingerprint(pid).await;
+        caller.restrictions.check(
+            tool,
+            &args,
+            &crate::restrictions::Evidence {
+                process: process.as_ref(),
+                ..Default::default()
+            },
+        ) == Ok(Decision::Allow)
     }
 
     /// Whether the runtime lets this session use a person's own profile.
@@ -813,39 +760,22 @@ impl BrowserEngine {
     /// that an active grant specifically covers `p`.
     fn authorize_existing(
         &self,
-        pid: i64,
-        window_id: u64,
+        caller: &Caller,
         product: Option<BrowserProduct>,
-    ) -> Refused<ExistingProfileAuth> {
+    ) -> Refused<ExistingProfileAuthSource> {
         let refused = |message| refuse(Code::BrowserConsentRequired, message);
-        let context = current_dispatch_authorization_context();
-        let mode = match &context {
-            Some(context) => context.mode(),
-            None => crate::authorization::configured_permission_mode()
-                .map_err(|error| refused(format!("permission mode is unavailable: {error}")))?,
-        };
-        if let Some(manifest) = context.as_ref().and_then(|c| c.capability_manifest()) {
-            let call = json!({"pid":pid, "window_id":window_id,
-                "strategy":{"kind":"existing_profile"}});
-            manifest_allows(Some(manifest), &call)?;
-        } else if mode == PermissionMode::Bounded {
-            return Err(refused(
-                "bounded mode needs an approved capability manifest".to_owned(),
-            ));
-        }
+        let mode = caller.mode;
         let granted = match product {
             None => self.has_any_active_grant("existing_profile"),
             Some(product) => self.grant_covers_product("existing_profile", Some(product)),
         };
         match mode {
-            PermissionMode::Unrestricted | PermissionMode::Bounded => Ok(
-                ExistingProfileAuth::Allowed(ExistingProfileAuthSource::ModeWithoutGrant),
-            ),
-            PermissionMode::Standard if granted => Ok(ExistingProfileAuth::Allowed(
-                ExistingProfileAuthSource::LaunchGrant,
-            )),
-            PermissionMode::Standard if self.broker.provider_id().is_some() => {
-                Ok(ExistingProfileAuth::AskHost(mode))
+            PermissionMode::Unrestricted | PermissionMode::Bounded => {
+                Ok(ExistingProfileAuthSource::ModeWithoutGrant)
+            }
+            PermissionMode::Standard if granted => Ok(ExistingProfileAuthSource::LaunchGrant),
+            PermissionMode::Standard if caller.approved => {
+                Ok(ExistingProfileAuthSource::ApprovalHost)
             }
             PermissionMode::Standard => {
                 let browser_cli = product.and_then(|p| p.cli_name());
@@ -996,9 +926,20 @@ impl BrowserEngine {
             {"tool":"get_window_state", "arguments":{"pid":pid, "window_id":window_id,
                 "session":session}},
         ]);
-        let denied = self
-            .authorize_existing(pid, window_id, Some(class.product_kind))
-            .err();
+        let request =
+            json!({"pid":pid,"window_id":window_id,"strategy":{"kind":"existing_profile"}});
+        let denied = if caller.restrictions.decision("browser_prepare", &request) == Decision::Deny
+        {
+            Some(refuse(
+                Code::BrowserConsentRequired,
+                "window outside manifest",
+            ))
+        } else if caller.host {
+            None
+        } else {
+            self.authorize_existing(caller, Some(class.product_kind))
+                .err()
+        };
         let missing_grant = |denied: &BrowserRefusal| {
             let detail = denied.detail.as_ref()?;
             (detail["reason"] == "launch_grant_required").then(|| detail["permission_mode"].clone())
@@ -1096,10 +1037,9 @@ impl BrowserEngine {
         window_id: u64,
         refresh: Option<&str>,
     ) -> Refused<Arc<Window>> {
-        let context = current_dispatch_authorization_context();
-        let manifest = context.as_ref().and_then(|c| c.capability_manifest());
+        let manifest = caller.restrictions.bounded();
         // A manifest may not allow reading these pages, not even this much.
-        let bound = self.bind_window(caller, pid, window_id, refresh, manifest.is_none());
+        let bound = self.bind_window(caller, pid, window_id, refresh, !manifest);
         bound.await
     }
 
@@ -1217,11 +1157,15 @@ impl BrowserEngine {
     }
 
     /// Refuse a tab that shows a page the session's manifest does not allow.
-    pub(super) async fn authorize_origin(&self, cdp: &CdpConnection, tab: &Tab) -> Refused<()> {
-        let context = current_dispatch_authorization_context();
-        let Some(manifest) = context.as_ref().and_then(|c| c.capability_manifest()) else {
+    pub(super) async fn authorize_origin(
+        &self,
+        manifest: &Restrictions,
+        cdp: &CdpConnection,
+        tab: &Tab,
+    ) -> Refused<()> {
+        if !manifest.bounded() {
             return Ok(());
-        };
+        }
         let url = self.live_url(cdp, tab).await?;
         let allowed = manifest.authorize_browser_url(&url);
         allowed.map_err(|error| {
@@ -1299,8 +1243,9 @@ fn shows(native: &str, page: &str) -> bool {
 }
 
 /// The browser windows that may be `native`, by place, then title, then by the
-/// tab they show. Only a window whose matching tabs all say they are hidden is
-/// ruled out by its tabs.
+/// tab they show. A window is ruled out only when its matching tabs all say
+/// they are hidden and a non-matching tab says it is visible, so a covered
+/// window showing the matching title stays a candidate.
 fn candidates(native: &NativeWindow, alone: bool, pages: &[Listed]) -> Vec<Vec<Listed>> {
     let mut windows: Vec<Vec<Listed>> = Vec::new();
     for page in pages.iter().cloned() {
@@ -1324,22 +1269,16 @@ fn candidates(native: &NativeWindow, alone: bool, pages: &[Listed]) -> Vec<Vec<L
         windows.retain(|window| window.iter().any(|page| titled(&page)));
     }
     if windows.len() > 1 {
-        let matched = shows_match(native, windows.iter().flatten());
         let possible = |window: &Vec<Listed>| {
             let hidden = |page: &Listed| page.visible == Some(false);
             let other = |page: &Listed| page.visible == Some(true) && !titled(&page);
-            !window.iter().filter(titled).all(hidden) || !(matched || window.iter().any(other))
+            !window.iter().filter(titled).all(hidden) || !window.iter().any(other)
         };
         if windows.iter().any(possible) {
             windows.retain(possible);
         }
     }
     windows
-}
-
-/// Whether a visible page has the native window's title.
-fn shows_match<'a>(native: &NativeWindow, mut pages: impl Iterator<Item = &'a Listed>) -> bool {
-    pages.any(|page| page.visible == Some(true) && shows(&native.title, &page.title))
 }
 
 fn only(mut windows: Vec<Vec<Listed>>) -> Refused<Vec<Listed>> {
@@ -1432,16 +1371,32 @@ async fn resolve_pages(
     let mut pages = list_pages(cdp).await?;
     let titled = |page: &Listed| shows(&native.title, &page.title);
     let mut windows = candidates(native, alone, &pages);
-    // The matching tabs first. When none is visible, a covered window may say
-    // so of every tab while another window shows some other tab.
-    for every in [false, true] {
-        if !may_ask || windows.len() < 2 || every && shows_match(native, windows.iter().flatten()) {
-            break;
-        }
-        let among: Vec<_> = windows.iter().flatten().map(|p| p.target.clone()).collect();
-        let wanted = |page: &Listed| among.contains(&page.target) && (every || titled(page));
-        ask_visibility(cdp, &mut pages, wanted).await;
+    if may_ask && windows.len() >= 2 {
+        // Probe title-matching tabs first. Then probe non-matching tabs only
+        // in candidate windows whose matching tabs all report hidden, because
+        // only those windows can be ruled out by a visible non-matching tab.
+        let matching: Vec<_> = windows
+            .iter()
+            .flatten()
+            .filter(|page| titled(page))
+            .map(|page| page.target.clone())
+            .collect();
+        ask_visibility(cdp, &mut pages, |page| matching.contains(&page.target)).await;
         windows = candidates(native, alone, &pages);
+        if windows.len() >= 2 {
+            let hidden = |page: &Listed| page.visible == Some(false);
+            let others: Vec<_> = windows
+                .iter()
+                .filter(|window| window.iter().filter(|page| titled(page)).all(hidden))
+                .flatten()
+                .filter(|page| !titled(page))
+                .map(|page| page.target.clone())
+                .collect();
+            if !others.is_empty() {
+                ask_visibility(cdp, &mut pages, |page| others.contains(&page.target)).await;
+                windows = candidates(native, alone, &pages);
+            }
+        }
     }
     let mut window = only(windows)?;
     let mut active = active_page(&native.title, &window);
@@ -1571,24 +1526,6 @@ pub fn is_valid_isolated_profile_name(name: &str) -> bool {
 }
 
 /// Whether the session's manifest permits starting a browser on `profile`.
-fn authorize_isolated(profile: &IsolatedProfile) -> Refused<()> {
-    let context = current_dispatch_authorization_context();
-    let Some(context) = context.filter(|context| {
-        context.mode() == PermissionMode::Bounded || context.capability_manifest().is_some()
-    }) else {
-        return Ok(());
-    };
-    let call = json!({"allow_launch":true, "profile":profile});
-    manifest_allows(context.capability_manifest(), &call)
-}
-
-fn manifest_allows(manifest: Option<&SessionManifest>, call: &Value) -> Refused<()> {
-    manifest
-        .ok_or_else(|| "bounded mode needs an approved capability manifest".to_owned())
-        .and_then(|manifest| manifest.authorize_call("browser_prepare", call))
-        .map_err(|error| refuse(Code::BrowserConsentRequired, error))
-}
-
 impl IsolatedProfile {
     /// The profile's directory, which may not exist yet.
     fn path(&self) -> Result<PathBuf, &'static str> {
@@ -1648,6 +1585,20 @@ fn not_started(why: impl std::fmt::Display) -> BrowserRefusal {
     refuse(Code::BrowserRouteUnavailable, message)
 }
 
+// Parent launcher env vars (e.g. CHROME_DESKTOP) override Chromium's own
+// Wayland app_id and X11 desktop association if inherited.
+#[cfg(target_os = "linux")]
+const INHERITED_LAUNCHER_ENV_VARS: [&str; 8] = [
+    "CHROME_DESKTOP",
+    "CHROME_WRAPPER",
+    "DESKTOP_STARTUP_ID",
+    "XDG_ACTIVATION_TOKEN",
+    "GIO_LAUNCHED_DESKTOP_FILE",
+    "GIO_LAUNCHED_DESKTOP_FILE_PID",
+    "BAMF_DESKTOP_FILE_HINT",
+    "ELECTRON_RUN_AS_NODE",
+];
+
 fn command(executable: &Path, profile: &Path) -> Command {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
@@ -1667,6 +1618,10 @@ fn command(executable: &Path, profile: &Path) -> Command {
     } else if cfg!(windows) {
         command.args(["--window-position=40,40", "--window-size=900,640"]);
     } else {
+        #[cfg(target_os = "linux")]
+        for var in INHERITED_LAUNCHER_ENV_VARS {
+            command.env_remove(var);
+        }
         command.arg("--password-store=basic");
         if set("WAYLAND_DISPLAY") && !set("DISPLAY") {
             command.arg("--ozone-platform=wayland");
@@ -1942,10 +1897,16 @@ mod tests {
         for (what, [inbox_a, notes_a, inbox_b, docs_b], bound) in [
             ("B has Inbox behind", [yes, no, no, yes], true),
             (
-                "only the matching tabs were asked",
-                [yes, None, no, None],
+                "A's other tab was not asked while B shows Docs",
+                [yes, None, no, yes],
                 true,
             ),
+            (
+                "only the matching tabs were asked",
+                [yes, None, no, None],
+                false,
+            ),
+            ("A shows Inbox and B is covered", [yes, no, no, no], false),
             ("A is covered and B shows Docs", [no, no, no, yes], true),
             ("both show Inbox", [yes, no, yes, no], false),
             ("B did not answer", [yes, no, None, None], false),
@@ -2035,6 +1996,127 @@ mod tests {
         assert!(few[1..].iter().all(|page| page.visible == Some(false)));
     }
 
+    /// A browser whose pages are `(target, window)` pairs with one title and
+    /// one place. The pages in `shown` say they are visible. Counts the
+    /// commands that attach to a page or run script in it.
+    async fn browser_with_same_looking_pages(
+        pages: &[(&'static str, i64)],
+        shown: &'static [&'static str],
+    ) -> (crate::browser::mock_cdp::MockCdpServer, Arc<Mutex<usize>>) {
+        use crate::browser::mock_cdp::{MockCdpServer, MockReply};
+        let reads = Arc::new(Mutex::new(0));
+        let counted = reads.clone();
+        let pages = pages.to_vec();
+        let server = MockCdpServer::start(Arc::new(move |call| match call.method.as_str() {
+            "Target.getTargets" => {
+                let info = |(target, _): &(&str, i64)| {
+                    json!({"targetId":target, "type":"page", "title":"News", "url":"https://a.test/"})
+                };
+                let infos: Vec<_> = pages.iter().map(info).collect();
+                MockReply::ok(json!({"targetInfos":infos}))
+            }
+            "Browser.getWindowForTarget" => {
+                let target = call.params["targetId"].as_str().unwrap();
+                let window = pages.iter().find(|(id, _)| *id == target).unwrap().1;
+                let bounds = json!({"left":0, "top":0, "width":800, "height":600});
+                MockReply::ok(json!({"windowId":window, "bounds":bounds}))
+            }
+            "Target.attachToTarget" => {
+                *counted.lock().unwrap() += 1;
+                let target = call.params["targetId"].as_str().unwrap();
+                MockReply::ok(json!({"sessionId":format!("s-{target}")}))
+            }
+            "Runtime.evaluate" => {
+                *counted.lock().unwrap() += 1;
+                let session = call.session_id.as_deref().unwrap();
+                let visible = shown.iter().any(|target| session == format!("s-{target}"));
+                MockReply::ok(json!({"result":{"value":visible}}))
+            }
+            "Target.detachFromTarget" => MockReply::ok(json!({})),
+            other => MockReply::method_not_found(other),
+        }))
+        .await;
+        (server, reads)
+    }
+
+    #[tokio::test]
+    async fn tabs_with_one_title_are_told_apart_by_the_one_that_says_it_is_visible() {
+        let pages = [("front", 1), ("back", 1)];
+        let (server, reads) = browser_with_same_looking_pages(&pages, &["back"]).await;
+        let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        let native = native("News - Chrome");
+
+        let (window, active) = resolve_pages(&cdp, &native, true, true).await.unwrap();
+        let targets: Vec<_> = window.iter().map(|page| page.target.as_str()).collect();
+        assert_eq!(targets, ["front", "back"]);
+        assert_eq!(active, Some(1));
+
+        // A manifest may not allow reading pages: the pages are not asked and
+        // the tab stays unknown instead of guessed.
+        *reads.lock().unwrap() = 0;
+        let (window, active) = resolve_pages(&cdp, &native, true, false).await.unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(active, None);
+        assert_eq!(*reads.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn tabs_with_one_title_stay_unknown_when_none_or_several_say_they_are_visible() {
+        let pages = [("front", 1), ("back", 1)];
+        for shown in [&[][..], &["front", "back"][..]] {
+            let (server, reads) = browser_with_same_looking_pages(&pages, shown).await;
+            let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+            let (window, active) = resolve_pages(&cdp, &native("News"), true, true)
+                .await
+                .unwrap();
+            assert_eq!(window.len(), 2, "{shown:?}");
+            assert_eq!(active, None, "{shown:?}");
+            assert!(*reads.lock().unwrap() > 0, "{shown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_in_one_place_with_one_title_stay_ambiguous_when_one_is_covered() {
+        let pages = [("covered", 1), ("shown", 2)];
+        let (server, reads) = browser_with_same_looking_pages(&pages, &["shown"]).await;
+        let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        let native = native("News - Chrome");
+
+        // A hidden matching tab with no visible non-matching tab only shows
+        // the window may be covered, not that another tab is active. Without
+        // window z-order, targeting either window must refuse instead of
+        // binding the covered window to the visible one.
+        let refused = resolve_pages(&cdp, &native, false, true).await;
+        assert_eq!(
+            refused.err().map(|r| r.code),
+            Some(Code::BrowserBindingAmbiguous)
+        );
+        assert!(*reads.lock().unwrap() > 0);
+
+        // Without leave to read the pages nothing tells the windows apart, so
+        // the window is refused without probing.
+        *reads.lock().unwrap() = 0;
+        let refused = resolve_pages(&cdp, &native, false, false).await;
+        assert_eq!(
+            refused.err().map(|r| r.code),
+            Some(Code::BrowserBindingAmbiguous)
+        );
+        assert_eq!(*reads.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn windows_in_one_place_with_one_title_are_refused_when_pages_do_not_tell_them_apart() {
+        let pages = [("left", 1), ("right", 2)];
+        for shown in [&[][..], &["left", "right"][..]] {
+            let (server, reads) = browser_with_same_looking_pages(&pages, shown).await;
+            let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+            let refused = resolve_pages(&cdp, &native("News"), false, true).await;
+            let code = refused.err().map(|refusal| refusal.code);
+            assert_eq!(code, Some(Code::BrowserBindingAmbiguous), "{shown:?}");
+            assert!(*reads.lock().unwrap() > 0, "{shown:?}");
+        }
+    }
+
     #[test]
     fn probing_the_active_port_tells_why_it_is_not_readable() {
         let profile = tempfile::tempdir().unwrap();
@@ -2096,5 +2178,25 @@ mod tests {
             profile(&["chrome", "https://example.test/?--user-data-dir=/p"]),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_launch_scrubs_inherited_desktop_identity_env_vars() {
+        let cmd = command(
+            Path::new("/usr/lib/chromium/chromium"),
+            Path::new("profile-under-test"),
+        );
+        let envs = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
+            .collect::<std::collections::HashMap<_, _>>();
+        for var in INHERITED_LAUNCHER_ENV_VARS {
+            assert_eq!(
+                envs.get(var),
+                Some(&false),
+                "{var} must be removed so isolated Chromium does not inherit parent app_id"
+            );
+        }
     }
 }

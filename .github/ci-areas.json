@@ -63,10 +63,8 @@
     "ci-cua-driver-quick.yml",
     "ci-cua-driver-valgrind.yml",
     "ci-cua-perception-release.yml",
-    "ci-cua-s1-weights.yml",
     "ci-cua-sandbox-doctor.yml",
     "ci-cua-spacesd.yml",
-    "ci-driver-mcp-candidate.yml",
     "ci-nix-linux.yml",
     "ci-platform-linux-portability.yml",
     "ci-rust-linux.yml",
@@ -98,11 +96,9 @@
     "ci-cua-driver-quick.yml",
     "ci-cua-driver-valgrind.yml",
     "ci-cua-perception-release.yml",
-    "ci-cua-s1-weights.yml",
     "ci-cua-sandbox-doctor.yml",
     "ci-cua-spaces-macos.yml",
     "ci-cua-spacesd.yml",
-    "ci-driver-mcp-candidate.yml",
     "ci-hyprland-plugin.yml",
     "ci-hyprland-plugin-kit.yml",
     "ci-jev-use.yml",
@@ -148,7 +144,6 @@
     "ci-cua-sdk.yml",
     "ci-cua-spaces-macos.yml",
     "ci-cua-spaces-web.yml",
-    "ci-cua-spaces.yml",
     "ci-cua-spacesd-html5.yml",
     "ci-cua-spacesd.yml",
     "ci-elastic.yml",
@@ -221,7 +216,6 @@
     "ci-check-docs-links.yml",
     "ci-cua-spaces-macos.yml",
     "ci-cua-spaces-web.yml",
-    "ci-cua-spaces.yml",
     "ci-installers.yml",
     "ci-test-scripts.yml",
     "license-check.yml"
@@ -233,6 +227,7 @@
    ],
    "workflows": [
     "ci-check-docs-links.yml",
+    "ci-cua-spacesd-html5.yml",
     "ci-test-scripts.yml",
     "license-check.yml"
    ]
@@ -257,9 +252,7 @@
   "python": {
    "paths": [
     "libs/python/**",
-    "libs/cua-bench/**",
-    "libs/cua-bench-rl/**",
-    "libs/cua-s1/**"
+    "libs/cua-bench/**"
    ],
    "workflows": [
     "ci-bench-ale-compat.yml",
@@ -268,10 +261,7 @@
     "ci-check-docs.yml",
     "ci-cua-contrib.yml",
     "ci-cua-driver-contract-clients.yml",
-    "ci-cua-s1-weights.yml",
-    "ci-cua-s1.yml",
     "ci-cua-sdk.yml",
-    "ci-driver-mcp-candidate.yml",
     "ci-py-bench.yml",
     "ci-test-python.yml",
     "ci-test-scripts.yml",
@@ -282,8 +272,7 @@
   },
   "typescript": {
    "paths": [
-    "libs/typescript/**",
-    "libs/cuabot/**"
+    "libs/typescript/**"
    ],
    "workflows": [
     "ci-check-docs-image-refs.yml",
@@ -313,10 +302,7 @@
   },
   "containers": {
    "paths": [
-    "libs/kasm/**",
-    "libs/qemu-docker/**",
-    "libs/xfce/**",
-    "libs/xfce-cua/**"
+    "libs/qemu-docker/**"
    ],
    "workflows": [
     "ci-check-docs-image-refs.yml",
@@ -338,7 +324,6 @@
     "ci-cua-contrib.yml",
     "ci-cua-sandbox-action.yml",
     "ci-jev-use.yml",
-    "ci-public-containerdisk-refs.yml",
     "ci-test-scripts.yml",
     "docs-compile-lanes.yml",
     "docs-driver-first-run-smoke.yml",

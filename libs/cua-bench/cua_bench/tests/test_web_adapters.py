@@ -325,6 +325,26 @@ def test_gated_dataset_names_the_access_page(monkeypatch, tmp_path):
         datasets.hf_file("osunlp/Online-Mind2Web", "x.json", "0" * 40, gated=True)
 
 
+def test_a_damaged_cached_dataset_file_is_downloaded_again(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUA_BENCH_CACHE", str(tmp_path))
+    monkeypatch.setenv("HF_TOKEN", "hf_x")
+    good = __import__("hashlib").sha256(b"good").hexdigest()
+    downloads = []
+
+    def fetch(url, dest, sha256=None, headers=None, timeout=300):
+        downloads.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"good")
+        return dest
+
+    monkeypatch.setattr(datasets, "fetch_url", fetch)
+    path = datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good)
+    path.write_bytes(b"dam")
+    assert datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good).read_bytes() == b"good"
+    assert datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good) == path
+    assert len(downloads) == 2
+
+
 def test_fetch_url_verifies_sha256(tmp_path, monkeypatch):
     src = tmp_path / "src.txt"
     src.write_text("hello")
@@ -389,6 +409,32 @@ def test_osworld_g(tmp_path):
     assert not in_polygon((99, 20), [100, 10, 120, 10, 120, 30, 100, 30])
     assert in_polygon((100, 20), [100, 10, 120, 10, 120, 30, 100, 30])  # on the edge
     assert polygon_centroid([0, 0, 2, 0, 2, 2, 0, 2]) == (1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("answer", "click", "score"),
+    [
+        ("INFEASIBLE: there is no Cindy on this screen", False, 1.0),
+        ("The task is impossible: there is no Cindy.", False, 1.0),
+        ("INFEASIBLE", True, 0.0),
+        ("DONE", False, 0.0),
+    ],
+)
+def test_osworld_g_refusal_in_the_agents_answer(tmp_path, answer, click, score):
+    data, images = _grounding_items(tmp_path)
+    mod = _load("tasks/osworld_g/main.py", "og_main")
+    adapter = mod.OSWorldGAdapter(data=data, images_dir=images)
+    refusal = adapter.tasks("train")[2]
+
+    async def episode():
+        s = DatasetSession()
+        await adapter.setup(refusal, s, None)
+        if click:
+            await s.click(1, 1)
+        s.final_answer, s.action_history = answer, []  # what every bundled agent leaves
+        return await adapter.evaluate(refusal, s, None)
+
+    assert asyncio.run(episode()) == score
 
 
 def test_screenspot_pro_exactly_one_click(tmp_path):

@@ -1,65 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Transport axis: CLI `set_config` visibility across daemon-backed shell
-//! processes.
-//!
-//! `CliDriver` starts a fresh shell process for each call, but all calls go
-//! through one test-owned daemon, so a `set_config` in one process must be
-//! visible to the next. MCP in-session visibility is owned by
-//! `protocol_tools_call_test::get_config_and_check_permissions`.
-//!
-//! The image test shares a temporary home across daemon restarts. The older
-//! `max_image_dimension` probe saves and restores its prior value. Run it with
-//!   cargo test -p cua-driver --test transport_config_persistence_test -- --ignored --nocapture
+//! `cua-driver config` settings are validated, shared between shell processes
+//! through their daemon, and kept across a daemon restart.
 
-use cua_driver_testkit::{CliDriver, Driver};
-
-const KEY: &str = "max_image_dimension";
-/// A distinctive probe value unlikely to be the current setting.
-const PROBE: u64 = 1234;
-
-fn config_max_dim(structured: &serde_json::Value) -> Option<u64> {
-    structured[KEY].as_u64()
-}
-
-/// CLI: a `set_config` in one shell process is observed by a separate
-/// `get_config` process through their shared daemon.
-#[test]
-#[ignore]
-fn cli_set_config_visible_across_daemon_backed_invocations() {
-    let mut cli = CliDriver::new();
-    if !cli.available() {
-        eprintln!("[transport] driver binary not built — skipping");
-        return;
-    }
-
-    // Save the current value so we can restore it.
-    let original = config_max_dim(cli.call("get_config", serde_json::json!({})).structured());
-
-    let set = cli.call(
-        "set_config",
-        serde_json::json!({ "key": KEY, "value": PROBE }),
-    );
-    assert!(!set.is_error(), "CLI set_config errored: {}", set.text());
-
-    // A fresh shell process must see the daemon-owned value.
-    let after = cli.call("get_config", serde_json::json!({}));
-    assert_eq!(
-        config_max_dim(after.structured()),
-        Some(PROBE),
-        "CLI set_config was not visible across daemon-backed invocations: {}",
-        after.text()
-    );
-
-    // Restore.
-    if let Some(orig) = original {
-        let _ = cli.call(
-            "set_config",
-            serde_json::json!({ "key": KEY, "value": orig }),
-        );
-    }
-}
+use cua_driver_testkit::CliDriver;
 
 #[test]
 fn packed_image_preferences_validate_persist_and_reset_through_the_cli() {
@@ -104,4 +49,55 @@ fn packed_image_preferences_validate_persist_and_reset_through_the_cli() {
     config(&second, &["reset"], true);
     assert_eq!(config(&second, &["get", "image.format"], true), "png");
     assert_eq!(config(&second, &["get", "image.quality"], true), "85");
+}
+
+/// The screenshot size cap is the one numeric setting saved without a section,
+/// and each platform has its own built-in cap.
+#[test]
+fn a_screenshot_size_cap_is_refused_or_saved_and_reset_restores_the_built_in_one() {
+    const KEY: &str = "max_image_dimension";
+    let home = tempfile::tempdir().unwrap();
+    let start = || CliDriver::with_daemon_env(&[("HOME", home.path().to_str().unwrap())]);
+    let config = |driver: &CliDriver, args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+            .args(["config", "--socket", driver.daemon_socket().unwrap()])
+            .args(args)
+            .env("HOME", home.path())
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .output()
+            .unwrap()
+    };
+    let cap = |driver: &CliDriver| {
+        let result = config(driver, &["get", KEY]);
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    let change = |driver: &CliDriver, args: &[&str]| {
+        let result = config(driver, args);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+
+    let first = start();
+    let built_in = cap(&first);
+    assert_ne!(built_in, "0", "the built-in cap is not native size");
+
+    change(&first, &["set", KEY, "800"]);
+    for value in ["-1", "1.5", "4294967296", "large", "null", "true"] {
+        let result = config(&first, &["set", KEY, value]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{value}: {result:?}");
+        assert!(result.stdout.is_empty(), "{value}: {result:?}");
+        assert!(error.contains(KEY), "{value}: {error}");
+        assert_eq!(cap(&first), "800", "{value}");
+    }
+
+    change(&first, &["set", KEY, "default"]);
+    assert_eq!(cap(&first), built_in);
+    change(&first, &["set", KEY, "0"]);
+    assert_eq!(cap(&first), "0");
+    change(&first, &["reset"]);
+    assert_eq!(cap(&first), built_in);
+    drop(first);
+
+    assert_eq!(cap(&start()), built_in, "after a daemon restart");
 }

@@ -16,9 +16,11 @@
 //!    Only uncloaked, non-minimized ones are kept, since a closed flyout
 //!    stays visible and titled but cloaked.
 //!
-//! Both sources require a visible window with a non-empty title. Windows returned
-//! by `EnumWindows` remain addressable when minimized, cloaked or zero-area,
-//! but are reported as off-screen.
+//! Both sources require a visible window. Titled windows from `EnumWindows`
+//! remain addressable when minimized, cloaked, owned, or zero-area (reported
+//! off-screen). A pid-scoped listing also includes untitled top-level windows
+//! when they are on-screen, unowned, non-tool, and not desktop/taskbar shell
+//! chrome.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -30,8 +32,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetGUIThreadInfo, GetWindow,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GW_OWNER,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE,
+    GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -62,6 +65,12 @@ impl WindowFilter {
             // A blocking dialog can live in a different process.
             Self::OwnedBy(hwnd) => owner() == Some(hwnd),
         }
+    }
+
+    /// Only a pid-scoped listing admits untitled windows; the unfiltered
+    /// desktop listing and owned-window walks stay titled-only.
+    fn allows_untitled(self) -> bool {
+        matches!(self, Self::Process(Some(_)))
     }
 }
 
@@ -105,7 +114,7 @@ fn merge_top_level_windows(
 
 /// Every top-level HWND on this desktop, including the immersive windows
 /// `EnumWindows` leaves out.
-fn top_level_handles() -> Vec<u64> {
+pub(crate) fn top_level_handles() -> Vec<u64> {
     let mut handles = Vec::new();
     let mut after = HWND::default();
     while let Ok(next) = unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), PCWSTR::null()) }
@@ -132,7 +141,7 @@ fn immersive_window_info(hwnd: u64, filter_pid: Option<u32>) -> Option<WindowInf
     {
         return None;
     }
-    window_info_with_state(hwnd, false, Some(false))
+    window_info_with_state(hwnd, false, Some(false), false)
 }
 
 /// Immersive flyouts need positive evidence that they are uncloaked.
@@ -168,7 +177,7 @@ pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<Windo
 /// Outcome of validating a caller-supplied `(pid, window_id)` pair.
 #[derive(Debug, Clone)]
 pub(crate) enum PidWindowLookup {
-    /// The HWND is a visible, titled top-level window owned by `pid`.
+    /// The HWND is a listed top-level window owned by `pid`.
     Found(WindowInfo),
     /// The HWND is listed, but under another pid.
     OtherPid(u32),
@@ -376,28 +385,97 @@ pub(crate) fn foreground_after_click_matches(
 
 /// The visible top-level windows of `pid`, titled or not.
 pub(crate) fn visible_windows(pid: u32) -> Vec<u64> {
-    struct Search {
-        pid: u32,
-        found: Vec<u64>,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
-        let search = &mut *(search.0 as *mut Search);
+    let mut found = Vec::new();
+    for_each_visible_window(|owner, hwnd| {
+        if owner == pid {
+            found.push(hwnd.0 as u64);
+        }
+    });
+    found
+}
+
+/// Titled top-level window owners, without fetching titles or DWM bounds.
+pub(crate) fn visible_app_owners() -> Vec<(u32, u64)> {
+    let mut owners = Vec::new();
+    for_each_visible_window(|pid, hwnd| {
+        if pid != 0 && unsafe { GetWindowTextLengthW(hwnd) } > 0 {
+            owners.push((pid, hwnd.0 as u64));
+        }
+    });
+    owners
+}
+
+fn for_each_visible_window<F: FnMut(u32, HWND)>(mut callback: F) {
+    unsafe extern "system" fn visit<F: FnMut(u32, HWND)>(hwnd: HWND, data: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == search.pid {
-                search.found.push(hwnd.0 as u64);
-            }
+            let callback = &mut *(data.0 as *mut F);
+            callback(pid, hwnd);
         }
         TRUE
     }
-    let mut search = Search {
-        pid,
-        found: Vec::new(),
+    // SAFETY: EnumWindows invokes the callback synchronously and serially.
+    // The callback and any data it borrows live through the call.
+    let _ = unsafe { EnumWindows(Some(visit::<F>), LPARAM(&mut callback as *mut F as isize)) };
+}
+
+/// When `menu_hwnd`'s GUI thread is actively in menu mode, return the top-level
+/// root HWND of its `hwndMenuOwner`.
+pub(crate) fn active_menu_owner_root(menu_hwnd: u64) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT, GUI_SYSTEMMENUMODE};
+    let hwnd = HWND(menu_hwnd as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
     };
-    // SAFETY: `search` outlives the synchronous enumeration that writes to it.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
+    // SAFETY: `info` is a writable struct of the declared size.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() {
+            return None;
+        }
+        let menu_flags = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        if (info.flags & menu_flags).0 == 0 || info.hwndMenuOwner.0.is_null() {
+            return None;
+        }
+        let root = GetAncestor(info.hwndMenuOwner, GA_ROOT);
+        let resolved = if root.0.is_null() {
+            info.hwndMenuOwner
+        } else {
+            root
+        };
+        (!resolved.0.is_null()).then_some(resolved.0 as usize as u64)
+    }
+}
+
+/// Whether `hwnd` has a direct `SHELLDLL_DefView` child (Explorer's desktop
+/// icon view container).
+pub(crate) fn has_shell_defview_child(hwnd: u64) -> bool {
+    let parent = HWND(hwnd as *mut _);
+    if parent.0.is_null() {
+        return false;
+    }
+    // SAFETY: `parent` is non-null and the class name is a null-terminated UTF-16 literal.
+    unsafe {
+        FindWindowExW(
+            Some(parent),
+            None,
+            windows::core::w!("SHELLDLL_DefView"),
+            PCWSTR::null(),
+        )
+    }
+    .is_ok_and(|child| !child.0.is_null())
+}
+
+/// Whether `hwnd` is a `WorkerW` window directly hosting `SHELLDLL_DefView`.
+pub(crate) fn is_desktop_worker_host(hwnd: u64) -> bool {
+    hwnd != 0
+        && crate::foreground_hit::is_desktop_worker_class(&window_class_name(HWND(hwnd as *mut _)))
+        && has_shell_defview_child(hwnd)
 }
 
 /// Whether the thread of `hwnd` is showing a menu.
@@ -480,30 +558,73 @@ fn foreground_matches(
     })
 }
 
+fn read_window_title(hwnd: HWND) -> String {
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (title_len + 1) as usize];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    let len = (copied as usize).min(buf.len());
+    let len = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+    let title = String::from_utf16_lossy(&buf[..len]);
+    if title.trim().is_empty() {
+        String::new()
+    } else {
+        title
+    }
+}
+
+fn untitled_window_is_listable(
+    has_owner: bool,
+    style: u32,
+    ex_style: u32,
+    class_name: &str,
+) -> bool {
+    !has_owner
+        && (style & WS_CHILD.0) == 0
+        && (ex_style & WS_EX_TOOLWINDOW.0) == 0
+        && !["WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+            .iter()
+            .any(|shell| class_name.eq_ignore_ascii_case(shell))
+}
+
+fn untitled_hwnd_allowed(hwnd: HWND) -> bool {
+    let has_owner = window_owner(hwnd.0 as u64).is_some();
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    untitled_window_is_listable(has_owner, style, ex_style, &window_class_name(hwnd))
+}
+
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let minimized = unsafe { IsIconic(native) }.as_bool();
-    window_info_with_state(hwnd, minimized, window_is_cloaked(native))
+    window_info_with_state(hwnd, minimized, window_is_cloaked(native), true)
 }
 
-fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> Option<WindowInfo> {
+fn window_info_with_state(
+    hwnd: u64,
+    minimized: bool,
+    cloaked: Option<bool>,
+    allow_untitled: bool,
+) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let pid = window_owner_pid(hwnd)?;
     if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
     }
-    let title_len = unsafe { GetWindowTextLengthW(native) };
-    if title_len == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; (title_len + 1) as usize];
-    unsafe { GetWindowTextW(native, &mut buf) };
-    let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let title = String::from_utf16_lossy(&buf[..title_len]);
-    if title.trim().is_empty() {
+    let title = read_window_title(native);
+    if title.is_empty() && (!allow_untitled || minimized || !untitled_hwnd_allowed(native)) {
         return None;
     }
     let (x, y, width, height) = get_window_bounds(native);
+    let is_on_screen = window_is_on_screen(minimized, cloaked, width, height);
+    if title.is_empty() && !is_on_screen {
+        return None;
+    }
     Some(WindowInfo {
         hwnd,
         pid,
@@ -512,7 +633,7 @@ fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> 
         y,
         width,
         height,
-        is_on_screen: window_is_on_screen(minimized, cloaked, width, height),
+        is_on_screen,
         minimized,
     })
 }
@@ -550,24 +671,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let minimized = IsIconic(hwnd).0 != 0;
 
-    // Get title (skip empty).
-    let title_len = GetWindowTextLengthW(hwnd);
-    if title_len == 0 {
-        return TRUE;
-    }
-    let mut buf = vec![0u16; (title_len + 1) as usize];
-    GetWindowTextW(hwnd, &mut buf);
-    let title = {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..len])
-    };
-    if title.trim().is_empty() {
+    let title = read_window_title(hwnd);
+    let allow_untitled = state.filter.allows_untitled();
+    if title.is_empty() && (!allow_untitled || minimized || !untitled_hwnd_allowed(hwnd)) {
         return TRUE;
     }
 
     // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
     let (x, y, w, h) = get_window_bounds(hwnd);
     let cloaked = window_is_cloaked(hwnd);
+    let is_on_screen = window_is_on_screen(minimized, cloaked, w, h);
+    if title.is_empty() && !is_on_screen {
+        return TRUE;
+    }
 
     state.windows.lock().unwrap().push(WindowInfo {
         hwnd: hwnd.0 as u64,
@@ -577,7 +693,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         y,
         width: w,
         height: h,
-        is_on_screen: window_is_on_screen(minimized, cloaked, w, h),
+        is_on_screen,
         minimized,
     });
 
@@ -790,8 +906,8 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
         // Build `WindowInfo` via `window_info_with_state` so empty or
         // whitespace-only titles are rejected and `is_on_screen` is computed
         // through `window_is_on_screen(false, Some(false), w, h)`.
-        if let Some(info) =
-            window_info_with_state(frame_hwnd, false, Some(false)).filter(|w| w.pid == afh_pid)
+        if let Some(info) = window_info_with_state(frame_hwnd, false, Some(false), false)
+            .filter(|w| w.pid == afh_pid)
         {
             scan.matched_frame = Some(info);
             return windows::Win32::Foundation::FALSE; // stop enumerating frames
@@ -982,11 +1098,12 @@ mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
         owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
-        target_dismissed, window_is_on_screen, PidWindowLookup, PostActionForegroundRelation,
-        WindowInfo,
+        target_dismissed, untitled_window_is_listable, window_is_on_screen, PidWindowLookup,
+        PostActionForegroundRelation, WindowFilter, WindowInfo,
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW};
 
     fn window(pid: u32, hwnd: u64) -> WindowInfo {
         WindowInfo {
@@ -1246,6 +1363,43 @@ mod exact_window_tests {
         assert!(!window_is_on_screen(false, Some(false), 0, 100));
         assert!(!window_is_on_screen(false, Some(false), -1, 100));
     }
+
+    #[test]
+    fn only_pid_scoped_listing_allows_untitled_windows() {
+        assert!(WindowFilter::Process(Some(42)).allows_untitled());
+        assert!(!WindowFilter::Process(None).allows_untitled());
+        assert!(!WindowFilter::OwnedBy(7).allows_untitled());
+    }
+
+    #[test]
+    fn untitled_filter_accepts_app_windows_and_rejects_noise() {
+        assert!(untitled_window_is_listable(
+            false,
+            0,
+            WS_EX_LAYERED.0,
+            "HwndWrapper[Ruler;;1]"
+        ));
+        assert!(!untitled_window_is_listable(
+            true,
+            0,
+            0,
+            "HwndWrapper[Ruler;;1]"
+        ));
+        assert!(!untitled_window_is_listable(
+            false,
+            WS_CHILD.0,
+            0,
+            "HwndWrapper[Ruler;;1]"
+        ));
+        assert!(!untitled_window_is_listable(
+            false,
+            0,
+            WS_EX_TOOLWINDOW.0,
+            "HwndWrapper[Ruler;;1]"
+        ));
+        assert!(!untitled_window_is_listable(false, 0, 0, "workerw"));
+        assert!(!untitled_window_is_listable(false, 0, 0, "Shell_TrayWnd"));
+    }
 }
 
 #[cfg(test)]
@@ -1371,6 +1525,71 @@ mod hung_window_tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "list_windows took {elapsed:?} with a hung window on the desktop"
+        );
+    }
+
+    #[test]
+    #[ignore = "shows windows on the interactive desktop"]
+    fn untitled_top_level_window_is_listed_and_noise_filtered() {
+        use super::{lookup_window_for_pid, owned_windows, PidWindowLookup};
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_POPUP,
+        };
+
+        struct Guard(HWND);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let mk = |ex, title: &str, parent| {
+            let h = unsafe {
+                let t = HSTRING::from(title);
+                CreateWindowExW(
+                    ex,
+                    w!("STATIC"),
+                    &t,
+                    WS_POPUP,
+                    40,
+                    40,
+                    240,
+                    80,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create window");
+            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+            Guard(h)
+        };
+        let (pid, na) = (std::process::id(), WS_EX_NOACTIVATE);
+        let untitled = mk(na, "", None);
+        let owned = mk(na, "", Some(untitled.0));
+        let tool = mk(na | WS_EX_TOOLWINDOW, "", None);
+        let dialog = mk(na, "Save As", Some(untitled.0));
+
+        let wins = list_windows(Some(pid));
+        let uid = untitled.0 .0 as u64;
+        assert!(wins
+            .iter()
+            .any(|w| w.hwnd == uid && w.title.is_empty() && w.is_on_screen));
+        assert!(
+            matches!(lookup_window_for_pid(pid, uid), PidWindowLookup::Found(w) if w.hwnd == uid)
+        );
+        for id in [owned.0 .0 as u64, tool.0 .0 as u64] {
+            assert!(wins.iter().all(|w| w.hwnd != id));
+            assert!(matches!(
+                lookup_window_for_pid(pid, id),
+                PidWindowLookup::Missing
+            ));
+        }
+        assert_eq!(
+            owned_windows(uid),
+            vec![(dialog.0 .0 as u64, "Save As".into())]
         );
     }
 }

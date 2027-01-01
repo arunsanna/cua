@@ -6,9 +6,8 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["yaml", "rego"]
-yaml = ["dep:regex"]
-rego = ["dep:regorus"]
+default = ["yaml"]
+yaml = []
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
@@ -21,12 +20,15 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = "0.1"
 serde_yaml_ng = { workspace = true }
-regex = { version = "1", optional = true }
-regorus = { version = "0.10.1", optional = true }
+regex = "1"
 # Used by the shared `image_utils` module — pure PNG/JPEG/resize/crosshair
 # helpers extracted from `platform-{macos,windows,linux}/src/capture.rs` so
 # all three platforms call the same code path.
 image = { workspace = true }
+# Stream shared native-order pixels into the same PNG codec used by image.
+png = "0.18"
+# The deflate stream of that codec's fast mode, for `image_utils::png_bands`.
+fdeflate = "0.3.7"
 # Compatibility constraint for image's zune-jpeg decoder. This dependency is
 # intentionally direct so SDK consumers without this workspace lockfile cannot
 # resolve the incompatible zune-core 0.5.2 release.
@@ -43,11 +45,16 @@ url = "2.5"
 # file names decomposed; already in the graph through `url`'s IDNA support.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 time = { workspace = true }
-fs2 = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
 jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.
 tempfile = "3"
+
+# SHA-256 with the CPU's SHA instructions on arm64 (Apple silicon, Graviton):
+# the driver hashes its executable, captures and downloaded archives, and the
+# portable code is about 5x slower.
+[target.'cfg(all(target_arch = "aarch64", not(windows)))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

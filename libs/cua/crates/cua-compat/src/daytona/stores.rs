@@ -1,38 +1,43 @@
 //! Small persisted collections of the Daytona gateway: volumes, secrets.
 //! Files are written 0600 next to the gateway's other state.
 
+use crate::statefile::StateFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 use tokio::sync::Mutex;
 
 /// A list kept in memory and saved to a JSON file after every change.
 pub struct Persist<T> {
-    path: Option<PathBuf>,
+    file: Option<StateFile>,
     pub items: Mutex<Vec<T>>,
+    /// Held from reading the list to having written it, so an older list is
+    /// never written over a newer one.
+    saving: Mutex<()>,
 }
 
 impl<T: Serialize + DeserializeOwned + Clone> Persist<T> {
-    pub fn open(path: Option<PathBuf>) -> Self {
-        let items = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        Self {
-            path,
+    /// Loads `path` (missing, or `None`: empty).
+    pub fn open(path: Option<PathBuf>) -> std::io::Result<Self> {
+        let (file, items) = match &path {
+            Some(p) => {
+                let (f, items) = StateFile::open::<Vec<T>>(p)?;
+                (Some(f), items)
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(Self {
+            file,
             items: Mutex::new(items),
-        }
+            saving: Mutex::new(()),
+        })
     }
 
     pub async fn save(&self) {
-        let Some(p) = &self.path else { return };
+        let Some(f) = &self.file else { return };
+        let _saving = self.saving.lock().await;
         let list = self.items.lock().await.clone();
-        if let Err(e) = crate::tls::write_file(
-            p,
-            &serde_json::to_vec_pretty(&list).expect("serialize"),
-            0o600,
-        ) {
-            tracing::warn!("compat: saving {}: {e}", p.display());
+        if let Err(e) = f.write(&serde_json::to_vec_pretty(&list).expect("serialize")) {
+            tracing::warn!("compat: saving {}: {e}", f.path().display());
         }
     }
 }
@@ -55,7 +60,7 @@ pub struct VolumeEntry {
 
 /// A Daytona secret. The value is write-only: it never leaves the gateway
 /// except into a sandbox's environment when the sandbox opts in.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretEntry {
     pub id: String,
     pub name: String,
@@ -68,6 +73,18 @@ pub struct SecretEntry {
     pub hosts: Vec<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+impl std::fmt::Debug for SecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key_id", &self.key_id)
+            .field("value", &"<redacted>")
+            .field("hosts", &self.hosts)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A Daytona warm pool and the Cua pool that serves it.

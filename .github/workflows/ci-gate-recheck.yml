@@ -47,8 +47,6 @@ on:
       - "CI: Cua Perception release contract"
       - "CI: cua proto contract"
       - "CI: cua-relay image"
-      - "CI: cua-s1 weights"
-      - "CI: cua-s1"
       - "CI: cua-sandbox action lint"
       - "CI: Image doctor with the driver and daemon under test"
       - "CI: cua SDK"
@@ -57,12 +55,10 @@ on:
       - "CI: Cua Spaces for macOS (SwiftUI)"
       - "CI: Cua Spaces SwiftUI Rust slice (producer)"
       - "CI: Cua Spaces web UI and Electron shell"
-      - "CI: Cua Spaces"
       - "CI: cua-spacesd-html5"
       - "CI: cua-spacesd"
       - "CI: cua-driver distro-compat matrix"
       - "CI: Driver Linux dependency bootstrap"
-      - "CI: Driver MCP candidate"
       - "CI: elastic pool"
       - "CI: flaky quarantine"
       - "CI: Hyprland plugin unit and mock"
@@ -115,7 +111,6 @@ on:
       - "Nightly: VM Space ready after boot"
       - "Nightly: QEMU VM lifecycle (KVM)"
       - "Perf: cua channel"
-      - "CD: Auto Release on Merge"
       - "Release: Auto-merge release PRs"
       - "CI: PR title"
       - "CI: Squash message"
@@ -144,7 +139,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts/ci_gate_recheck.py

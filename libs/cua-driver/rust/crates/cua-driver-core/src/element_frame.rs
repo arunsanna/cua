@@ -75,20 +75,6 @@ pub fn capture_scale(delivered: (u32, u32), captured: (u32, u32)) -> f64 {
     }
 }
 
-/// Delivered screenshot pixels per native-capture pixel (the inverse of
-/// [`capture_scale`]).
-pub fn delivered_scale(delivered: (u32, u32), captured: (u32, u32)) -> f64 {
-    let (dw, dh) = delivered;
-    let (cw, ch) = captured;
-    if dw > 0 && cw > 0 && dw != cw {
-        f64::from(dw) / f64::from(cw)
-    } else if dh > 0 && ch > 0 && dh != ch {
-        f64::from(dh) / f64::from(ch)
-    } else {
-        1.0
-    }
-}
-
 /// Publish `frame_scale` (delivered screenshot pixels per captured window
 /// pixel) and the captured width/height, only when the capture was downsized
 /// on either axis. A caller that reads no `frame_scale` can take screenshot
@@ -122,11 +108,15 @@ fn screenshot_frame(frame: &Value, (ox, oy): (f64, f64), scale: f64) -> Option<V
     let y = frame.get("y")?.as_f64()?;
     let w = frame.get("w")?.as_f64()?;
     let h = frame.get("h")?.as_f64()?;
+    let left = ((x - ox) * scale).round() as i64;
+    let top = ((y - oy) * scale).round() as i64;
+    let right = ((x - ox + w) * scale).round() as i64;
+    let bottom = ((y - oy + h) * scale).round() as i64;
     Some(json!({
-        "x": ((x - ox) * scale).round() as i64,
-        "y": ((y - oy) * scale).round() as i64,
-        "w": (w * scale).round() as i64,
-        "h": (h * scale).round() as i64,
+        "x": left,
+        "y": top,
+        "w": right - left,
+        "h": bottom - top,
     }))
 }
 
@@ -197,7 +187,6 @@ mod tests {
         assert_eq!(downsized["screenshot_original_width"], 2880);
         assert_eq!(downsized["screenshot_original_height"], 1824);
         assert_eq!(capture_scale((1099, 696), (2880, 1824)), 2880.0 / 1099.0);
-        assert_eq!(delivered_scale((1099, 696), (2880, 1824)), 1099.0 / 2880.0);
 
         // Height-only downscale (for example a 1-px-wide window).
         let mut tall = json!({});
@@ -206,13 +195,11 @@ mod tests {
         assert_eq!(tall["screenshot_original_width"], 1);
         assert_eq!(tall["screenshot_original_height"], 2000);
         assert_eq!(capture_scale((1, 1000), (1, 2000)), 2.0);
-        assert_eq!(delivered_scale((1, 1000), (1, 2000)), 0.5);
 
         let mut native = json!({});
         publish_frame_dimensions(&mut native, (800, 600), (800, 600));
         assert_eq!(native, json!({}));
         assert_eq!(capture_scale((800, 600), (800, 600)), 1.0);
-        assert_eq!(delivered_scale((800, 600), (800, 600)), 1.0);
 
         let mut space = json!({});
         publish_coordinate_space(&mut space, 1099, 696);
@@ -230,5 +217,30 @@ mod tests {
         let elements = vec![json!({"frame": {"x": 1, "y": 2, "w": 3, "h": 4}})];
         let out = with_screenshot_frames(elements, (0.0, 0.0), 0.0);
         assert!(out[0].get("screenshot_frame").is_none());
+    }
+
+    #[test]
+    fn screenshot_frame_width_matches_the_rounded_edge_span() {
+        let elements = vec![json!({"frame": {"x": 1.0, "y": 2.0, "w": 11.0, "h": 11.0}})];
+        let out = with_screenshot_frames(elements, (0.0, 0.0), 0.5);
+        let sf = &out[0]["screenshot_frame"];
+        let left = sf["x"].as_i64().unwrap();
+        let top = sf["y"].as_i64().unwrap();
+        let w = sf["w"].as_i64().unwrap();
+        let h = sf["h"].as_i64().unwrap();
+        assert_eq!(left, 1, "round(1.0 * 0.5) = round(0.5) = 1");
+        assert_eq!(top, 1, "round(2.0 * 0.5) = round(1.0) = 1");
+        let right = ((1.0 + 11.0) * 0.5_f64).round() as i64;
+        let bottom = ((2.0 + 11.0) * 0.5_f64).round() as i64;
+        assert_eq!(
+            w,
+            right - left,
+            "width must equal the rounded right edge minus the rounded left edge"
+        );
+        assert_eq!(
+            h,
+            bottom - top,
+            "height must equal the rounded bottom edge minus the rounded top edge"
+        );
     }
 }

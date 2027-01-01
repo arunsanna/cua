@@ -28,6 +28,11 @@ on:
         required: false
         type: string
         default: ""
+      x_server:
+        description: "X server of the desktop lanes: xvfb or xvnc (TigerVNC)"
+        required: false
+        type: string
+        default: xvfb
   workflow_dispatch:
     inputs:
       ref:
@@ -54,6 +59,14 @@ on:
         description: "Comma list of harness hosts for the shared lane (for example electron); empty runs them all"
         required: false
         default: ""
+      x_server:
+        description: "X server of the desktop lanes; only xvfb runs certify"
+        required: false
+        type: choice
+        default: xvfb
+        options:
+          - xvfb
+          - xvnc
 
 permissions:
   contents: read
@@ -62,6 +75,7 @@ permissions:
 env:
   # A proof requested alongside a diagnostic lane also needs the shared action test.
   CUA_E2E_DESKTOP: ${{ inputs.verify_skill && inputs.lane != 'shared' && 'all' || inputs.lane }}
+  CUA_E2E_X_SERVER: ${{ inputs.x_server }}
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_HTTP_MULTIPLEXING: "false"
@@ -79,7 +93,7 @@ env:
 # Identical dispatches queue behind the running certification instead of
 # racing it. In-progress runs are never cancelled.
 concurrency:
-  group: e2e-rust-linux-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.lane }}-${{ inputs.cell_filter }}
+  group: e2e-rust-linux-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.lane }}-${{ inputs.cell_filter }}-${{ inputs.x_server }}
   cancel-in-progress: false
 
 jobs:
@@ -118,16 +132,27 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
+      # The browser build seeds release dependencies. The desktop tests
+      # seed an unoptimized profile that the release driver cannot reuse.
       - uses: ./.github/actions/rust-cache
+        if: matrix.part == 'driver'
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          shared-key: ${{ matrix.part == 'driver' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}
+          shared-key: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}
           fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          save-if: "false"
+      - uses: ./.github/actions/rust-cache
+        if: matrix.part == 'tests'
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-e2e-shared
+          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.source.outputs.sha == github.sha }}
       - name: Install Rust build dependencies
         uses: ./.github/actions/apt-install
         with:
@@ -138,7 +163,7 @@ jobs:
       - name: Compile desktop binaries for this run
         run: python3 scripts/ci/lib/desktop_e2e.py build ${{ matrix.part }}
       - name: Share desktop binaries
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-linux-${{ needs.source.outputs.sha }}-${{ matrix.part }}
           path: ${{ runner.temp }}/desktop-${{ matrix.part }}.tar.zst
@@ -159,7 +184,7 @@ jobs:
       CUA_E2E_VIDEO: always
       CUA_E2E_WARM_FIXTURES: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Test evidence checker and workflow offline
@@ -170,7 +195,7 @@ jobs:
           pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
           path: ${{ runner.temp }}
           merge-multiple: "true"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -187,7 +212,7 @@ jobs:
         run: .cursor/skills/verify-cua-driver/scripts/verify-linux.sh x11
       - name: Upload verification evidence after cleanup
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-cua-driver-evidence
           path: artifacts/cua-driver/verify/run-*
@@ -212,9 +237,18 @@ jobs:
       CUA_E2E_SHARED_SHARD: ${{ matrix.shard.name }}
       CUA_E2E_HARNESS_FILTER: ${{ inputs.harness_filter || matrix.shard.filter }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # The workflow can test an older commit that has no session script.
+      - name: Check out this workflow's session script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: scripts/ci/linux/x11-session.sh
+          sparse-checkout-cone-mode: false
       - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
@@ -222,7 +256,9 @@ jobs:
           path: ${{ runner.temp }}
           merge-multiple: "true"
       # Only Tauri still compiles a Rust fixture on the test runner.
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
         if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'
       - uses: ./.github/actions/rust-cache
         if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'
@@ -231,7 +267,7 @@ jobs:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: "false"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ matrix.shard.name != 'electron' && github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -240,7 +276,8 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            ${{ inputs.x_server == 'xvnc' && 'tigervnc-standalone-server' || 'xvfb xauth' }}
+            dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
             python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
             libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
             libei1 libpipewire-0.3-0t64
@@ -254,13 +291,10 @@ jobs:
       - name: Run shared Rust behavior matrix
         env:
           CUA_E2E_INTERNAL_LANE: shared
-        run: |
-          xvfb-run -a --server-args="-screen 0 1920x1080x24" \
-            dbus-run-session -- bash -lc \
-            "openbox >/tmp/cua-openbox.log 2>&1 & picom --backend xrender --config /dev/null >/tmp/cua-picom.log 2>&1 & sleep 2; scripts/ci/linux/run-rust-e2e.sh"
+        run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload shared results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-shared-${{ matrix.shard.name }}
           path: artifacts/cua-driver/linux
@@ -277,16 +311,25 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # The workflow can test an older commit that has no session script.
+      - name: Check out this workflow's session script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: scripts/ci/linux/x11-session.sh
+          sparse-checkout-cone-mode: false
       - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
           pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
           path: ${{ runner.temp }}
           merge-multiple: "true"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -295,20 +338,18 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            ${{ inputs.x_server == 'xvnc' && 'tigervnc-standalone-server' || 'xvfb xauth' }}
+            dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
             python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
             libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
             libei1 libpipewire-0.3-0t64 gir1.2-gtk-4.0
       - name: Run GTK3 and GTK4 native Rust harnesses
         env:
           CUA_E2E_INTERNAL_LANE: native
-        run: |
-          xvfb-run -a --server-args="-screen 0 1920x1080x24" \
-            dbus-run-session -- bash -lc \
-            "openbox >/tmp/cua-openbox.log 2>&1 & picom --backend xrender --config /dev/null >/tmp/cua-picom.log 2>&1 & sleep 2; scripts/ci/linux/run-rust-e2e.sh"
+        run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload native results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-native
           path: artifacts/cua-driver/linux
@@ -325,16 +366,25 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # The workflow can test an older commit that has no session script.
+      - name: Check out this workflow's session script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: scripts/ci/linux/x11-session.sh
+          sparse-checkout-cone-mode: false
       - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
           pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
           path: ${{ runner.temp }}
           merge-multiple: "true"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
@@ -343,20 +393,18 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            ${{ inputs.x_server == 'xvnc' && 'tigervnc-standalone-server' || 'xvfb xauth' }}
+            dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
             python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
             libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
             libei1 libpipewire-0.3-0t64 python3-tk
       - name: Run capture and desktop-scope contracts
         env:
           CUA_E2E_INTERNAL_LANE: capture
-        run: |
-          xvfb-run -a --server-args="-screen 0 1920x1080x24" \
-            dbus-run-session -- bash -lc \
-            "openbox >/tmp/cua-openbox.log 2>&1 & picom --backend xrender --config /dev/null >/tmp/cua-picom.log 2>&1 & sleep 2; scripts/ci/linux/run-rust-e2e.sh"
+        run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload capture results
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-capture
           path: artifacts/cua-driver/linux
@@ -373,7 +421,7 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
       - name: Download this run's installer binaries
@@ -411,12 +459,12 @@ jobs:
             sleep 1
           done
           test -S "$socket"
-          "$installed" --socket "$socket" call get_config '{}' \
+          "$installed" call --socket "$socket" get_config '{}' \
             | tee "$RUNNER_TEMP/cua-driver-local-config.json"
           grep -Fq "$CUA_DRIVER_SOURCE_SHA" "$RUNNER_TEMP/cua-driver-local-config.json"
       - name: Upload installer evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-install-local
           path: |
@@ -433,15 +481,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # download-artifact v5 and later drop the <artifact>/ directory when a
+      # pattern matches one artifact. The next steps read that directory.
+      - name: Keep one directory per artifact
+        id: layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERN: rust-linux-*
+          ROOT: artifacts
+        run: |
+          set -euo pipefail
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name' | sort -u)
+          matched=()
+          while IFS= read -r name; do
+            # shellcheck disable=SC2053 # PATTERN is a glob
+            if [[ -n "$name" && "$name" == $PATTERN ]]; then matched+=("$name"); fi
+          done <<< "$names"
+          if [[ ${#matched[@]} == 1 ]]; then ROOT="$ROOT/${matched[0]}"; fi
+          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
       - name: Download lane results
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Release gates share the caller's run; skip its build artifacts.
           pattern: rust-linux-*
-          path: artifacts
+          path: ${{ steps.layout.outputs.path }}
       - name: Publish matrix summary
         shell: bash
         env:
@@ -451,7 +517,7 @@ jobs:
           {
             echo "# CUA Rust Linux E2E matrix"
             echo
-            echo "The desktop lanes share one driver and one set of compiled tests."
+            echo "The desktop lanes share one driver and one set of compiled tests. X server: $CUA_E2E_X_SERVER."
             echo
           } > "$summary_path"
           artifacts_json=$(gh api \
@@ -515,7 +581,7 @@ jobs:
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload matrix summary
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-matrix-summary
           path: matrix-summary.md
@@ -539,7 +605,7 @@ jobs:
     # combined with the lane=='all' check this keeps certification fail-closed
     # against both lane failures and diagnostic-lane dispatches. Manual
     # dispatches and release-gate calls certify the same complete matrix.
-    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' }}
+    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == '' && inputs.x_server != 'xvnc' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' }}
     needs: [source, shared, native, capture, installer]
     name: "Linux / canonical certification"
     runs-on: ubuntu-latest
@@ -592,7 +658,7 @@ jobs:
               certified_at: $certified_at
             }' | tee certification.json
       - name: Upload canonical certification
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-linux-e2e-certification
           path: certification.json

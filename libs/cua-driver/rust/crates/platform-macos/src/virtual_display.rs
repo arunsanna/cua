@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::tools::set_window_frame::parking;
+use crate::events::AxWait;
+use crate::os::frame::parking;
+use cua_driver_core::os::DisplayInfo;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -10,7 +12,6 @@ use core_graphics::display::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
     CGConfigureOption, CGDisplay, CGDisplayBounds, CGDisplayConfigRef, CGDisplayMode, CGError,
 };
-use cua_driver_core::pacing::poll_until;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, msg_send_id, sel};
@@ -26,7 +27,8 @@ const VENDOR_ID: u32 = 0x0505;
 const PRODUCT_ID: u32 = 0x5678;
 const GLOBAL_QUEUE_PRIORITY_HIGH: isize = 2;
 const DISPLAY_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const DISPLAY_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+// First registration can take longer than a mode change or teardown.
+const DISPLAY_ONLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 extern "C" {
     fn CGGetOnlineDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
@@ -37,21 +39,9 @@ struct Handle(Retained<AnyObject>);
 
 unsafe impl Send for Handle {}
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DisplayInfo {
-    pub display_id: u32,
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
 #[derive(Default)]
 struct Displays {
-    live: HashMap<u32, Handle>,
-    /// macOS identifies a display by vendor, product and serial, so a serial
-    /// is never reused while the daemon runs.
-    serials_used: u32,
+    live: HashMap<u32, (u32, Handle)>,
 }
 
 static DISPLAYS: LazyLock<Mutex<Displays>> = LazyLock::new(Default::default);
@@ -103,7 +93,63 @@ pub fn list() -> Vec<DisplayInfo> {
         .collect()
 }
 
+// ColorSync retains profiles after a virtual display disappears. Bound the
+// identities we create, and skip displays that are still online during teardown.
+fn free_serial(is_used: impl Fn(u32) -> bool) -> Option<u32> {
+    (FIRST_SERIAL..FIRST_SERIAL + MAX_DISPLAYS as u32).find(|&serial| !is_used(serial))
+}
+
+// CGDisplayIsOnline can return -1 for removed IDs, which is truthy in
+// core-graphics. Check the online list for both registration and teardown.
+fn online_display_ids() -> Result<Vec<u32>, String> {
+    let mut count = 0;
+    let status = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) };
+    if status != 0 {
+        return Err(format!("could not count online displays ({status})"));
+    }
+    // Ask for one extra slot so a display arriving during enumeration cannot
+    // silently truncate the list used to check identity collisions.
+    let capacity = count.saturating_add(1);
+    let mut ids = vec![0; capacity as usize];
+    let status = unsafe { CGGetOnlineDisplayList(capacity, ids.as_mut_ptr(), &mut count) };
+    if status != 0 || count >= capacity {
+        return Err(format!(
+            "could not enumerate a stable display list ({status})"
+        ));
+    }
+    ids.truncate(count as usize);
+    Ok(ids)
+}
+
+fn online_display_serials() -> Result<Vec<u32>, String> {
+    Ok(online_display_ids()?
+        .into_iter()
+        .map(CGDisplay::new)
+        .filter(|d| d.vendor_number() == VENDOR_ID && d.model_number() == PRODUCT_ID)
+        .map(|d| d.serial_number())
+        .collect())
+}
+
 pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
+    create_with_layout(width, height, name, SavedLayout::extend)
+}
+
+// A visibility fixture can use either side of the primary. Moving an already
+// extended display in libtest (which has no AppKit event loop) can leave
+// CoreGraphics reporting the old layout after the display has been removed.
+#[cfg(test)]
+pub(crate) fn create_fixture(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
+    create_with_layout(width, height, name, |layout, id| {
+        layout.check_extended(id).or_else(|_| layout.extend(id))
+    })
+}
+
+fn create_with_layout(
+    width: u32,
+    height: u32,
+    name: &str,
+    place: impl FnOnce(&SavedLayout, u32) -> Result<DisplayInfo, String>,
+) -> Result<DisplayInfo, String> {
     validate_size(width, height)?;
     let _guard = parking::lock();
     let mut displays = displays();
@@ -113,8 +159,11 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
     // Capture before creation: WindowServer may immediately mirror the new
     // display and change the physical screen's mode and origin (#9185).
     let layout = SavedLayout::capture()?;
-    let serial = FIRST_SERIAL + displays.serials_used;
-    displays.serials_used += 1;
+    let online_serials = online_display_serials()?;
+    let serial = free_serial(|serial| {
+        online_serials.contains(&serial) || displays.live.values().any(|(used, _)| *used == serial)
+    })
+    .ok_or("no virtual display identity is available; retry after teardown")?;
     let mut restore_error = None;
     let created = (|| -> Result<_, String> {
         // Declared before `handle` so `handle` always drops first on error or
@@ -126,7 +175,15 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
             return Err("CGVirtualDisplay returned display id 0".into());
         }
         rollback.set_display_id(id);
-        let info = layout.extend(id)?;
+        wait_for_online(id)?;
+        ensure_size(&handle, id, width, height)?;
+        let info = place(&layout, id)?;
+        if !has_size(&info, width, height) {
+            return Err(format!(
+                "macOS set agent display {id} to {}x{} instead of {width}x{height}",
+                info.width, info.height
+            ));
+        }
         rollback.disarm();
         Ok((handle, info))
     })();
@@ -139,7 +196,7 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
             });
         }
     };
-    displays.live.insert(info.display_id, handle);
+    displays.live.insert(info.display_id, (serial, handle));
     Ok(info)
 }
 
@@ -487,17 +544,22 @@ impl SavedLayout {
     }
 
     fn extend(&self, id: u32) -> Result<DisplayInfo, String> {
-        wait_for_online(id)?;
         self.apply(Some(id))?;
+        let actual = self.check_extended(id)?;
+        let (x, y) = extension_origin(self.displays.iter().map(|s| &s.info));
+        if actual.x != f64::from(x) || actual.y != f64::from(y) {
+            return Err("macOS did not preserve an extended agent display layout".into());
+        }
+        Ok(actual)
+    }
+
+    fn check_extended(&self, id: u32) -> Result<DisplayInfo, String> {
         self.check_saved_displays()?;
         let actual = bounds_of(id);
-        let (x, y) = extension_origin(self.displays.iter().map(|s| &s.info));
-        if !CGDisplay::new(id).is_online()
+        if !online_display_ids()?.contains(&id)
             || CGDisplay::new(id).is_in_mirror_set()
             || actual.width <= 0.0
             || actual.height <= 0.0
-            || actual.x != f64::from(x)
-            || actual.y != f64::from(y)
             || self.displays.iter().any(|s| overlaps(&actual, &s.info))
         {
             return Err("macOS did not preserve an extended agent display layout".into());
@@ -610,20 +672,42 @@ fn saved_mode_matches(saved: Option<&CGDisplayMode>, current: Option<&CGDisplayM
 }
 
 fn wait_for_online(id: u32) -> Result<(), String> {
-    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
-        let online = CGDisplay::new(id).is_online()
-            && bounds_of(id).width > 0.0
-            && bounds_of(id).height > 0.0;
-        online.then_some(())
-    })
-    .ok_or_else(|| format!("agent display {id} did not come online"))
+    AxWait::for_displays()
+        .until(DISPLAY_ONLINE_TIMEOUT, |_| {
+            if !online_display_ids().ok()?.contains(&id) {
+                return None;
+            }
+            let bounds = bounds_of(id);
+            (bounds.width > 0.0 && bounds.height > 0.0).then_some(())
+        })
+        .ok_or_else(|| format!("agent display {id} did not come online"))
 }
 
-fn wait_for_offline(id: u32) -> bool {
-    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
-        (!CGDisplay::new(id).is_online()).then_some(())
+fn has_size(info: &DisplayInfo, width: u32, height: u32) -> bool {
+    info.width == f64::from(width) && info.height == f64::from(height)
+}
+
+// macOS remembers the mode last used by a serial and restores it over the
+// requested one when both fit the new display. Applying the settings again
+// once the display is online makes the requested mode stick.
+fn ensure_size(handle: &Handle, id: u32, width: u32, height: u32) -> Result<(), String> {
+    if has_size(&bounds_of(id), width, height) {
+        return Ok(());
+    }
+    let wait = AxWait::for_displays();
+    unsafe { apply_mode(&handle.0, width, height)? };
+    wait.until(DISPLAY_WAIT_TIMEOUT, |_| {
+        has_size(&bounds_of(id), width, height).then_some(())
     })
-    .is_some()
+    .ok_or_else(|| format!("agent display {id} did not switch to {width}x{height}"))
+}
+
+pub(crate) fn wait_for_offline(id: u32) -> bool {
+    AxWait::for_displays()
+        .until(DISPLAY_WAIT_TIMEOUT, |_| {
+            (!online_display_ids().ok()?.contains(&id)).then_some(())
+        })
+        .is_some()
 }
 
 fn round_coord(value: f64) -> i32 {
@@ -716,9 +800,8 @@ fn classes() -> Result<Classes, String> {
 unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Handle, String> {
     let Classes {
         descriptor: descriptor_class,
-        settings: settings_class,
-        mode: mode_class,
         display: display_class,
+        ..
     } = classes()?;
 
     let descriptor: Retained<AnyObject> = msg_send_id![descriptor_class, new];
@@ -744,7 +827,16 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
     let display: Option<Retained<AnyObject>> =
         msg_send_id![msg_send_id![display_class, alloc], initWithDescriptor: &*descriptor];
     let display = display.ok_or("CGVirtualDisplay initWithDescriptor failed")?;
+    apply_mode(&display, width, height)?;
+    Ok(Handle(display))
+}
 
+unsafe fn apply_mode(display: &AnyObject, width: u32, height: u32) -> Result<(), String> {
+    let Classes {
+        settings: settings_class,
+        mode: mode_class,
+        ..
+    } = classes()?;
     let settings: Retained<AnyObject> = msg_send_id![settings_class, new];
     let hidpi: u32 = 0;
     let _: () = msg_send![&*settings, setHiDPI: hidpi];
@@ -756,16 +848,76 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
     ];
     let modes = NSArray::from_vec(vec![mode]);
     let _: () = msg_send![&*settings, setModes: &*modes];
-    let applied: bool = msg_send![&*display, applySettings: &*settings];
+    let applied: bool = msg_send![display, applySettings: &*settings];
     if !applied {
         return Err("CGVirtualDisplay applySettings failed".into());
     }
-    Ok(Handle(display))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_display_serials_reuse_only_free_slots() {
+        assert_eq!(free_serial(|_| false), Some(FIRST_SERIAL));
+        assert_eq!(
+            free_serial(|serial| serial == FIRST_SERIAL),
+            Some(FIRST_SERIAL + 1)
+        );
+        assert_eq!(
+            free_serial(|serial| serial == FIRST_SERIAL + 1),
+            Some(FIRST_SERIAL)
+        );
+        assert_eq!(free_serial(|_| true), None);
+    }
+
+    #[test]
+    #[ignore = "creates live macOS displays; run serially on a disposable desktop"]
+    fn native_layout_reuses_serial_after_teardown() {
+        let mut restore = RestoreLayout {
+            layout: SavedLayout::capture().unwrap(),
+            owned: Vec::new(),
+        };
+        // Same aspect ratio, so macOS can restore the first size on the second.
+        let first = create(1280, 800, "Cua serial reuse regression").unwrap();
+        restore.owned.push(first.display_id);
+        let serial = CGDisplay::new(first.display_id).serial_number();
+        remove(first.display_id).unwrap();
+        restore.owned.clear();
+        assert!(
+            AxWait::for_displays()
+                .until(DISPLAY_WAIT_TIMEOUT, |_| {
+                    let online = online_display_serials().ok()?;
+                    (!online.contains(&serial)).then_some(())
+                })
+                .is_some(),
+            "serial {serial} stayed in the online display list"
+        );
+
+        let next = create(1440, 900, "Cua serial reuse regression").unwrap();
+        restore.owned.push(next.display_id);
+        assert_eq!(CGDisplay::new(next.display_id).serial_number(), serial);
+        assert_eq!((next.width, next.height), (1440.0, 900.0));
+        assert!(!CGDisplay::new(next.display_id).is_in_mirror_set());
+
+        let current = SavedLayout::capture().unwrap();
+        assert_eq!(current.main, restore.layout.main);
+        for saved in &restore.layout.displays {
+            let actual = current
+                .displays
+                .iter()
+                .find(|d| d.info.display_id == saved.info.display_id)
+                .unwrap();
+            assert_eq!(actual.info, saved.info);
+            assert_eq!(actual.mirror_of, saved.mirror_of);
+            assert!(saved_mode_matches(
+                saved.mode.as_ref(),
+                actual.mode.as_ref()
+            ));
+        }
+    }
 
     fn screen(id: u32, x: f64, y: f64, width: f64, height: f64) -> DisplayInfo {
         DisplayInfo {

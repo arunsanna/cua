@@ -172,9 +172,11 @@ fn short_command(cmd: &str) -> String {
 fn host_of(url: &str) -> String {
     let u = url.trim();
     let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
-    rest.split(['/', '?', '#'])
-        .next()
-        .unwrap_or(rest)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // A URL can carry `user:password@` or `token@`: never on a row.
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
         .to_string()
 }
 
@@ -515,6 +517,7 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
         || matches!(
             key,
             "click"
+                | "hover"
                 | "double_click"
                 | "right_click"
                 | "type_text"
@@ -544,7 +547,7 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
     let input = input.get("arguments").unwrap_or(input);
     let k = key.strip_prefix("computer_").unwrap_or(key);
     match k {
-        "click" if input["button"] == "none" => row(c, "Moved the cursor", ""),
+        "hover" => row(c, "Moved the cursor", ""),
         "click" if input["button"] == "right" => row(c, "Right-clicked", ""),
         "click" if input["count"] == 2 => row(c, "Double-clicked", ""),
         "click" => row(c, "Clicked", ""),
@@ -608,7 +611,7 @@ mod tests {
     #[test]
     fn direct_and_relayed_computer_rows_report_gestures_and_omit_page_data() {
         for (name, args, line) in [
-            ("click", json!({"button":"none"}), "Moved the cursor"),
+            ("hover", json!({"x":1,"y":2}), "Moved the cursor"),
             ("click", json!({"button":"right"}), "Right-clicked"),
             ("click", json!({"count":2}), "Double-clicked"),
             (
@@ -783,6 +786,21 @@ mod tests {
             tool_row("", "", "", &Value::Null, "").line,
         ] {
             assert!(!l.contains('\u{b7}') && !l.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn a_fetched_page_is_named_without_the_sign_in_its_url_carries() {
+        for (url, line) in [
+            ("https://me:s3cret@example.org/a", "Fetched example.org"),
+            (
+                "https://tok@en@example.org:8443?q=1",
+                "Fetched example.org:8443",
+            ),
+            ("https://example.org/@someone", "Fetched example.org"),
+        ] {
+            let r = tool_row("WebFetch", "fetch", "", &json!({"url": url}), "");
+            assert_eq!(r.line, line);
         }
     }
 

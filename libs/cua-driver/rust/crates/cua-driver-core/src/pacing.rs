@@ -3,7 +3,11 @@
 
 //! Input timing, text batching and the reporting budget for a step.
 //!
-//! Mouse, key and WebKit timings come from the macOS host environment.
+//! The gesture timings are shared by the macOS, Linux and Windows adapters.
+//! A press hold ([`click_gap`], [`mouse_primer_settle`]) shrinks to the
+//! smallest gap in a direct foreground session, which has no other desktop
+//! user to protect. The gaps a target interprets ([`multi_click_gap`],
+//! [`DEFAULT_SCROLL_TICK_GAP`], [`DEFAULT_KEY_GAP`]) are the same in both modes.
 //! Only the host can opt into full report budgets for intermediate steps.
 //! Cursor motion never blocks dispatch. See `Skills/cua-driver/EMBEDDING.md`.
 
@@ -21,7 +25,22 @@ pub const WEBKIT_SETTLE_ENV: &str = "CUA_DRIVER_WEBKIT_SETTLE_MS";
 
 pub const DEFAULT_MOUSE_PRIMER: Duration = Duration::from_millis(12);
 pub const DEFAULT_CLICK_GAP: Duration = Duration::from_millis(28);
-pub const DEFAULT_MULTI_CLICK_GAP: Duration = Duration::from_millis(80);
+/// Pause between the clicks of a multi-click: long enough for Chromium to
+/// process one pair before the next, well under every double-click threshold.
+pub const DEFAULT_MULTI_CLICK_GAP: Duration =
+    Duration::from_millis(if cfg!(target_os = "linux") { 50 } else { 80 });
+/// Pause after each wheel detent sent as an event of its own: one 60 Hz frame.
+pub const DEFAULT_SCROLL_TICK_GAP: Duration = Duration::from_millis(16);
+/// Hold of a single key and the smallest pause of paced typing. Posted Windows
+/// keys need it for the target to translate the press before the release.
+/// Only the macOS adapter lets [`KEY_GAP_ENV`] replace it.
+pub const DEFAULT_KEY_GAP: Duration = Duration::from_millis(if cfg!(target_os = "linux") {
+    10
+} else if cfg!(windows) {
+    4
+} else {
+    8
+});
 pub const DEFAULT_WEBKIT_SETTLE_CAP: Duration = Duration::from_millis(800);
 
 /// Smallest mouse gap; smaller values are raised, as for key gaps.
@@ -79,6 +98,8 @@ pub fn mouse_primer_settle() -> Duration {
     mouse_timing(MOUSE_PRIMER_ENV, DEFAULT_MOUSE_PRIMER, &TIMES)
 }
 
+/// How long a button stays down in a click, and before the first motion of a
+/// drag made of posted messages.
 pub fn click_gap() -> Duration {
     static TIMES: [std::sync::OnceLock<Duration>; 2] = [const { std::sync::OnceLock::new() }; 2];
     mouse_timing(CLICK_GAP_ENV, DEFAULT_CLICK_GAP, &TIMES)
@@ -130,44 +151,57 @@ pub fn wait_until_stable(
     }
 }
 
+fn poll_until_with<T>(
+    timeout: Duration,
+    poll: Duration,
+    now: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(answer) = check() {
+            return Some(answer);
+        }
+        let left = timeout.saturating_sub(now());
+        if left.is_zero() {
+            return None;
+        }
+        sleep(poll.min(left));
+    }
+}
+
 /// Ask `check` every `poll`, blocking, until it answers or `timeout` runs out.
 /// It is asked at least once, and once more when the time is up.
 pub fn poll_until<T>(
     timeout: Duration,
     poll: Duration,
-    mut check: impl FnMut() -> Option<T>,
+    check: impl FnMut() -> Option<T>,
 ) -> Option<T> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(answer) = check() {
-            return Some(answer);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        std::thread::sleep(poll.min(left));
-    }
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        poll,
+        move || start.elapsed(),
+        std::thread::sleep,
+        check,
+    )
 }
 
-/// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
-/// blocking, for at most `timeout`. One no starts the stable time over.
-pub fn poll_until_held(
+/// [`poll_until`] for a change that something announces: `pause` blocks until
+/// the announcement, for at most the time left that it is given.
+pub fn await_until<T>(
     timeout: Duration,
-    poll: Duration,
-    stable: Duration,
-    mut ready: impl FnMut() -> bool,
-) -> bool {
-    let mut since = None;
-    poll_until(timeout, poll, || {
-        let now = Instant::now();
-        if !ready() {
-            since = None;
-            return None;
-        }
-        (now.duration_since(*since.get_or_insert(now)) >= stable).then_some(())
-    })
-    .is_some()
+    pause: impl FnMut(Duration),
+    check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        Duration::MAX,
+        move || start.elapsed(),
+        pause,
+        check,
+    )
 }
 
 /// Ask `check` after every `poll`, without blocking the runtime, until it
@@ -177,19 +211,19 @@ pub async fn poll_after<F: std::future::Future<Output = bool>>(
     poll: Duration,
     mut check: impl FnMut() -> F,
 ) -> bool {
-    let deadline = Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         tokio::time::sleep(poll).await;
         if check().await {
             return true;
         }
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return false;
         }
     }
 }
 
-/// Gap between synthesized key events, in milliseconds.
+/// Gap between synthesized key events on macOS, in milliseconds.
 pub const KEY_GAP_ENV: &str = "CUA_DRIVER_KEY_GAP_MS";
 
 /// Smallest accepted gap. Smaller values (including `0`) are raised, because
@@ -363,47 +397,70 @@ mod tests {
     /// never sleeps past it, so a long poll interval cannot stretch the bound.
     #[test]
     fn poll_until_ends_at_the_first_answer_or_the_timeout() {
-        let ms = Duration::from_millis;
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
         let mut reads = 0;
-        let answer = poll_until(ms(5000), ms(1), || {
-            reads += 1;
-            (reads >= 3).then_some(reads)
-        });
+        let answer = poll_until_with(
+            ms(5000),
+            ms(1),
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            || {
+                reads += 1;
+                (reads >= 3).then_some(reads)
+            },
+        );
         assert_eq!(answer, Some(3));
+        assert_eq!(sleeps, vec![ms(1), ms(1)]);
+        assert_eq!(now.get(), ms(2));
 
-        let started = Instant::now();
-        assert_eq!(poll_until(ms(30), ms(5000), || None::<()>), None);
-        assert!((ms(30)..ms(1000)).contains(&started.elapsed()));
-    }
-
-    #[test]
-    fn a_held_wait_starts_over_when_the_condition_lapses() {
-        let ms = Duration::from_millis;
-        let started = Instant::now();
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
         let mut reads = 0;
-        let held = poll_until_held(ms(5000), ms(1), ms(20), || {
-            reads += 1;
-            reads != 4
-        });
-        assert!(held && reads > 5);
-        assert!(started.elapsed() >= ms(20));
-        assert!(!poll_until_held(ms(10), ms(1), ms(5000), || true));
-        assert!(!poll_until_held(ms(10), ms(1), ms(0), || false));
+        let timed_out = poll_until_with(
+            ms(30),
+            ms(5000),
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            || {
+                reads += 1;
+                None::<()>
+            },
+        );
+        assert_eq!(timed_out, None);
+        assert_eq!(reads, 2);
+        assert_eq!(sleeps, vec![ms(30)]);
+        assert_eq!(now.get(), ms(30));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_wait_after_a_request_never_reads_at_once() {
-        let ms = Duration::from_millis;
-        let started = Instant::now();
-        assert!(poll_after(ms(0), ms(10), || async { true }).await);
+        let started = tokio::time::Instant::now();
+        let reads = Cell::new(0);
+        assert!(
+            poll_after(ms(0), ms(10), || {
+                assert!(started.elapsed() >= ms(10));
+                reads.set(reads.get() + 1);
+                std::future::ready(true)
+            })
+            .await
+        );
+        assert_eq!(reads.get(), 1);
         assert!(started.elapsed() >= ms(10));
-        let reads = std::cell::Cell::new(0);
+
+        let reads = Cell::new(0);
         let check = || {
             reads.set(reads.get() + 1);
             std::future::ready(false)
         };
         assert!(!poll_after(ms(25), ms(10), check).await);
-        assert!(reads.get() >= 2);
+        assert_eq!(reads.get(), 3);
     }
 
     #[test]
@@ -415,6 +472,18 @@ mod tests {
         for raw in ["", "abc", "-1", "1.5", "8ms"] {
             assert_eq!(mouse_gap_from_raw(Some(raw), ms(28)), ms(28), "{raw:?}");
         }
+    }
+
+    /// Only the hold is padding for a protected session. A direct one keeps
+    /// the gap that makes two clicks a double-click.
+    #[tokio::test]
+    async fn a_direct_session_shortens_the_hold_but_not_the_multi_click_gap() {
+        use crate::desktop_state::DesktopMode;
+        let timings = || async { (click_gap(), multi_click_gap()) };
+        let protected = DesktopMode::Background.scope(timings()).await;
+        let direct = DesktopMode::Foreground.scope(timings()).await;
+        assert_eq!(protected, (DEFAULT_CLICK_GAP, DEFAULT_MULTI_CLICK_GAP));
+        assert_eq!(direct, (MIN_MOUSE_GAP, DEFAULT_MULTI_CLICK_GAP));
     }
 
     #[test]
@@ -664,5 +733,34 @@ mod tests {
             resolve(StepPacing::Single, Some("full")),
             StepPacing::Single
         );
+    }
+
+    #[test]
+    fn an_announced_change_is_read_after_each_pause_and_once_more_at_the_end() {
+        let ms = Duration::from_millis;
+        let (pauses, reads) = (Cell::new(0), Cell::new(0));
+        // The announcement ends the pause at once: nothing else is slept.
+        let found = await_until(
+            Duration::from_secs(3600),
+            |left| {
+                assert!(left > Duration::from_secs(3000));
+                pauses.set(pauses.get() + 1);
+            },
+            || {
+                reads.set(reads.get() + 1);
+                (reads.get() == 3).then_some("shown")
+            },
+        );
+        assert_eq!((found, pauses.get(), reads.get()), (Some("shown"), 2, 3));
+
+        // Nothing announced: the one pause gets all the time there is.
+        reads.set(0);
+        let started = Instant::now();
+        let missed = await_until(ms(20), std::thread::sleep, || {
+            reads.set(reads.get() + 1);
+            None::<()>
+        });
+        assert!(missed.is_none() && started.elapsed() >= ms(20));
+        assert_eq!(reads.get(), 2);
     }
 }

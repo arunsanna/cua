@@ -16,6 +16,7 @@ pub use cua_image::{
     sidecar::Sidecar,
     spec::ImageLayer,
 };
+use cua_spacesd_client::accept::{Listener, accept};
 use cua_spacesd_client::{ConnectOptions, SpacesdClient};
 
 use crate::placement::{self, Kind, On, Runtime};
@@ -343,6 +344,11 @@ pub struct CreateOptions {
     /// and [`Sandboxes::create_cancellable`] mint one when `None` so rollback
     /// deletes only the instance and state file this attempt created.
     pub create_id: Option<String>,
+    /// A local create that never adopts what is already there: a name that
+    /// is taken is [`crate::RuntimeError::AlreadyExists`], and the create
+    /// always carries its `create_id`, so the runtime refuses an instance
+    /// another create made and a rollback leaves it alone.
+    pub create_new: bool,
 }
 
 impl std::fmt::Debug for CreateOptions {
@@ -360,7 +366,7 @@ impl std::fmt::Debug for CreateOptions {
             .field("wait_for", &self.wait_for)
             .field("ready_timeout", &self.ready_timeout)
             .field("ready_timeout_given", &self.ready_timeout_given)
-            .field("env", &self.env)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("command", &self.command)
             .field("env_token", &self.env_token.as_ref().map(|_| "<redacted>"))
             .field("firmware", &self.firmware)
@@ -388,7 +394,23 @@ impl std::fmt::Debug for CreateOptions {
             .field("forkable", &self.forkable)
             .field("keep_files", &self.keep_files)
             .field("create_id", &self.create_id)
+            .field("create_new", &self.create_new)
             .finish()
+    }
+}
+
+/// Strips a leading local backend selector (`container:`, `docker:`, `vm:`, or
+/// `lume:`) from `image`, leaving URL schemes (`://`) and plain references
+/// unchanged.
+pub fn strip_backend_prefix(image: &str) -> &str {
+    let image = image.trim();
+    match image.split_once(':') {
+        Some((p, r))
+            if ["container", "docker", "vm", "lume"].contains(&p) && !r.starts_with("//") =>
+        {
+            r
+        }
+        _ => image,
     }
 }
 
@@ -433,6 +455,7 @@ impl CreateOptions {
             forkable: false,
             keep_files: None,
             create_id: None,
+            create_new: false,
         }
     }
 
@@ -456,24 +479,9 @@ impl CreateOptions {
 
     /// The credentials, scoped to `image`'s registry when unscoped.
     fn scoped_credentials(&self) -> Option<RegistryCredentials> {
-        self.registry_credentials.clone().map(|c| match c.registry {
-            Some(_) => c,
-            None => {
-                // `container:` / `vm:` / `docker:` / `lume:` pick a local
-                // backend; the registry is the reference's.
-                let image = self.image.trim();
-                let reference = match image.split_once(':') {
-                    Some((p, r))
-                        if ["container", "docker", "vm", "lume"].contains(&p)
-                            && !r.starts_with("//") =>
-                    {
-                        r
-                    }
-                    _ => image,
-                };
-                c.for_registry(cua_image::registry_of(reference))
-            }
-        })
+        self.registry_credentials
+            .as_ref()
+            .map(|c| c.bound_to(strip_backend_prefix(&self.image)))
     }
 
     /// The location this create runs on (`None` for direct).
@@ -687,6 +695,8 @@ struct Inner {
     /// their own undo (such as `Spaces::undo`) can still report accurately that
     /// the instance was removed without deleting another create's registry entry.
     discarded_creates: std::sync::Mutex<std::collections::VecDeque<String>>,
+    /// Names forks are being made under now ([`Sandboxes::fork`]).
+    forking: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Creates, finds and manages sandboxes across providers. Cheap to clone.
@@ -744,6 +754,7 @@ impl SandboxesBuilder {
                 state: self.state_dir.map(StateStore::new).unwrap_or_default(),
                 http: HttpClient::new(),
                 discarded_creates: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                forking: Default::default(),
             }),
         }
     }
@@ -877,6 +888,26 @@ impl Sandboxes {
         self.create_inner(options, None).await
     }
 
+    /// Refuses a create whose name is recorded for a sandbox somewhere else
+    /// (`local:box` when `aws:box` exists): both would share one state file,
+    /// and the one recorded last would leave the other running unrecorded.
+    fn check_name_free_elsewhere(&self, o: &CreateOptions) -> Result<()> {
+        let Some(other) = o.name.as_deref().and_then(|n| self.inner.state.load(n)) else {
+            return Ok(());
+        };
+        let same = match o.provider {
+            ProviderKind::Contrib => {
+                contrib::contrib_of(&other).map(|(word, _)| word) == o.contrib.as_deref()
+            }
+            kind => provider_of(&other) == kind,
+        };
+        if same {
+            Ok(())
+        } else {
+            Err(crate::state::name_taken(&other))
+        }
+    }
+
     async fn create_inner(
         &self,
         mut options: CreateOptions,
@@ -891,6 +922,7 @@ impl Sandboxes {
         }
         report(Progress::phase(Phase::Preparing).detail(&options.image));
         options.apply_placement()?;
+        self.check_name_free_elsewhere(&options)?;
         options.validate_sidecars()?;
         if options.disk_gb.is_some_and(|g| g > 0) && options.provider != ProviderKind::Local {
             return Err(Error::InvalidArgument(
@@ -899,6 +931,14 @@ impl Sandboxes {
         }
         let mut options = self.build_image(options).await?;
         let preexisting = match (&options.provider, options.name.as_deref()) {
+            (ProviderKind::Local, Some(name)) if options.create_new && !name.is_empty() => {
+                if self.local_name_taken(name).await {
+                    return Err(Error::Runtime(crate::RuntimeError::AlreadyExists(
+                        name.to_string(),
+                    )));
+                }
+                false
+            }
             (ProviderKind::Local, Some(name)) if !name.is_empty() => {
                 self.local_name_in_use(name).await
             }
@@ -955,8 +995,11 @@ impl Sandboxes {
             report(Progress::phase(Phase::WaitingForServices).detail("cua-spacesd"));
             let budget = spacesd_budget(&options, remaining);
             // A microVM may have been restored from a snapshot other Spaces
-            // share: its cua-spacesd regenerates what it holds in memory.
-            ready = if sandbox.restores_shared_memory() {
+            // share: its cua-spacesd regenerates what it holds in memory. An
+            // already-initialized pre-existing sandbox keeps its identity.
+            ready = if sandbox.restores_shared_memory()
+                && (!preexisting || sandbox.needs_new_machine())
+            {
                 sandbox.wait_new_machine(budget).await
             } else {
                 sandbox.wait_spacesd(budget).await
@@ -1182,7 +1225,7 @@ impl Sandboxes {
             _ => false,
         };
         if o.provider == ProviderKind::Local {
-            if fresh {
+            if fresh || o.create_new {
                 if o.create_id.as_deref().is_none_or(str::is_empty) {
                     o.create_id = Some(mint_create_id());
                 }
@@ -1249,7 +1292,10 @@ impl Sandboxes {
                 let word = plan.contrib.clone().unwrap_or_default();
                 let removed = match self.contrib_provider(&word) {
                     Ok(p) => p.abort_create(&name).await.map(|()| {
-                        let _ = self.inner.state.delete(&name);
+                        let _ = self.inner.state.delete_ref(&SandboxRef::Contrib {
+                            provider: word.clone(),
+                            name: name.clone(),
+                        });
                         true
                     }),
                     Err(e) => Err(e),
@@ -1410,6 +1456,13 @@ impl Sandboxes {
             }
         };
         let env_token = local_env_token_keeping(o, recorded);
+        // An instance that is there keeps its network settings, whatever this
+        // create asks for. A record whose instance is gone gets a new one.
+        let keeps_network = preexisting
+            && !matches!(
+                rt.status(&name).await,
+                Err(crate::RuntimeError::NotFound(_))
+            );
         let owner = o.create_id.as_deref().unwrap_or("");
         if ephemeral {
             // Before anything exists: a crash from here on leaves a lease
@@ -1474,6 +1527,7 @@ impl Sandboxes {
         {
             services.remove("env");
         }
+        let mut instance_id = (!ephemeral).then(crate::state::new_instance_id);
         if !ephemeral {
             let saved = self.save_local_state(
                 &name,
@@ -1483,13 +1537,14 @@ impl Sandboxes {
                 &services,
                 env_token.as_deref(),
                 image_info.as_ref(),
+                instance_id.as_deref().expect("named sandbox instance id"),
                 !preexisting,
+                keeps_network,
             )?;
             if !saved {
-                let owned = self
-                    .inner
-                    .state
-                    .load(&name)
+                let existing = self.inner.state.load(&name);
+                let owned = existing
+                    .as_ref()
                     .is_some_and(|s| s.create_id() == Some(owner) && !owner.is_empty());
                 if !owned {
                     let _ = self
@@ -1497,12 +1552,16 @@ impl Sandboxes {
                         .await;
                     return Err(Error::Runtime(crate::RuntimeError::AlreadyExists(name)));
                 }
+                instance_id = existing.and_then(|s| s.instance_id().map(str::to_string));
             }
         }
         Ok(Sandbox {
             mgr: self.clone(),
             name,
             ephemeral,
+            instance_id,
+            ephemeral_needs_new_machine: Arc::new(AtomicBool::new(ephemeral)),
+            ephemeral_init_lock: Default::default(),
             env_token,
             bootstrap_token: Default::default(),
             services,
@@ -1524,7 +1583,9 @@ impl Sandboxes {
         services: &BTreeMap<String, u16>,
         env_token: Option<&str>,
         image_info: Option<&ImageInfo>,
+        instance_id: &str,
         only_if_absent: bool,
+        keeps_network: bool,
     ) -> Result<bool> {
         let (backend, ep) = (inst.backend.as_str(), &inst.endpoints);
         let api_port = ep
@@ -1534,7 +1595,39 @@ impl Sandboxes {
             .or_else(|| ep.ports.values().next().copied())
             .unwrap_or(ENV_PORT);
         let mut extra = Map::new();
+        extra.insert(
+            crate::state::INSTANCE_ID_KEY.into(),
+            Value::String(instance_id.to_string()),
+        );
+        // A brand-new instance gets `Init { new_machine: true }` on its first
+        // connection; re-creating over an existing instance preserves whether
+        // it was already initialized.
+        let needs_new_machine = if keeps_network {
+            self.inner.state.needs_new_machine(name)
+        } else {
+            true
+        };
+        if needs_new_machine {
+            extra.insert(
+                crate::state::NEEDS_NEW_MACHINE_KEY.into(),
+                Value::Bool(true),
+            );
+        }
         extra.insert("services".into(), serde_json::to_value(services)?);
+        // As recorded, even when it cannot be read: a fork must refuse that,
+        // not start with what a retry asked for. Without a record the engine
+        // is asked when it is forked.
+        let network = if keeps_network {
+            match self.inner.state.load(name) {
+                Some(SandboxState::Local(mut l)) => l.extra.remove(crate::state::NETWORK_KEY),
+                None => None,
+            }
+        } else {
+            Some(serde_json::to_value(o.effective_network())?)
+        };
+        if let Some(n) = network {
+            extra.insert(crate::state::NETWORK_KEY.into(), n);
+        }
         let preserved_create_id = if only_if_absent {
             None
         } else {
@@ -1593,7 +1686,7 @@ impl Sandboxes {
         if only_if_absent {
             self.inner.state.save_if_absent(&state)
         } else {
-            self.inner.state.save(&state).map(|()| true)
+            self.inner.state.save_in_place(&state).map(|()| true)
         }
     }
 
@@ -1621,6 +1714,9 @@ impl Sandboxes {
                 .map(str::to_string)
                 .unwrap_or_else(|| endpoint.host().to_string()),
             ephemeral: true,
+            instance_id: None,
+            ephemeral_needs_new_machine: Arc::new(AtomicBool::new(false)),
+            ephemeral_init_lock: Default::default(),
             env_token: token,
             bootstrap_token: Default::default(),
             services: [("env".to_string(), endpoint.port())].into(),
@@ -1687,6 +1783,21 @@ impl Sandboxes {
         }
         match self.local() {
             Ok(rt) => !matches!(rt.status(name).await, Err(crate::RuntimeError::NotFound(_))),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether something local is known to have `name`: a recorded sandbox,
+    /// or an instance the runtime answers for. Unlike
+    /// [`Sandboxes::local_name_in_use`], an engine that does not answer is
+    /// not proof; a create that relies on this carries a `create_id`, which
+    /// the runtime checks before it starts anything under the name.
+    pub async fn local_name_taken(&self, name: &str) -> bool {
+        if self.inner.state.load(name).is_some() {
+            return true;
+        }
+        match self.local() {
+            Ok(rt) => rt.status(name).await.is_ok(),
             Err(_) => false,
         }
     }
@@ -1856,6 +1967,14 @@ impl Sandboxes {
                     mgr: self.clone(),
                     name: l.name,
                     ephemeral: false,
+                    instance_id: l
+                        .extra
+                        .get(crate::state::INSTANCE_ID_KEY)
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string),
+                    ephemeral_needs_new_machine: Arc::new(AtomicBool::new(false)),
+                    ephemeral_init_lock: Default::default(),
                     env_token: l
                         .extra
                         .get("env_token")
@@ -2303,7 +2422,7 @@ impl Sandboxes {
                 let rt = self.local()?;
                 let inst = rt.resume(name).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                self.inner.state.set_status(name, "running")?;
+                self.record_running(name)?;
                 // A resumed VM reports running once it has an address; what
                 // its create waited for (a Space's cua-spacesd: 20 to 40 s
                 // later in a macOS guest) comes after. Resume waits for the
@@ -2368,7 +2487,8 @@ impl Sandboxes {
         if ep.ports.is_empty() && ep.vnc.is_none() && ep.qmp.is_none() {
             return Ok(());
         }
-        if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
+        self.inner.state.modify(name, |s| {
+            let SandboxState::Local(l) = s;
             if !ep.host.is_empty() {
                 l.host = ep.host.clone();
             }
@@ -2404,9 +2524,8 @@ impl Sandboxes {
                 l.extra
                     .insert("container_id".into(), Value::String(c.clone()));
             }
-            self.inner.state.save(&SandboxState::Local(l))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Persists a confirmed live power state when it disagrees with the state
@@ -2463,7 +2582,27 @@ impl Sandboxes {
     ) -> Result<cua_vmm::egress::Enforcement> {
         policy.parse().map_err(|e| Error::InvalidArgument(e.0))?;
         match self.kind_of(name)? {
-            (ProviderKind::Local, _) => Ok(self.local()?.set_egress(name, policy).await?),
+            (ProviderKind::Local, SandboxState::Local(l)) => {
+                let rt = self.local()?;
+                // The lists are its network settings' own lists too. Settings
+                // that cannot be read refuse the change before it is applied.
+                let kept = match l.network_settings()? {
+                    Some(s) => Some(s),
+                    None => rt.kept_network(&l.runtime_type, name).await?,
+                };
+                // `None`: the engine keeps them and copies them to forks. Its
+                // preset is not known here, so none is recorded for it.
+                let next =
+                    kept.map(|s| cua_vmm::network::NetworkSettings::with_lists(Some(s), policy));
+                if let Some(s) = &next {
+                    crate::state::check_network_settings(s).map_err(Error::InvalidArgument)?;
+                }
+                let how = rt.set_egress(name, policy).await?;
+                if let Some(s) = &next {
+                    self.record_network(name, s)?;
+                }
+                Ok(how)
+            }
             (kind, _) => Err(Error::Unsupported {
                 provider: kind,
                 op: EGRESS_LOCAL_ONLY.into(),
@@ -2482,12 +2621,30 @@ impl Sandboxes {
             .validate()
             .map_err(|e| Error::InvalidArgument(e.0))?;
         match self.kind_of(name)? {
-            (ProviderKind::Local, _) => Ok(self.local()?.set_network(name, settings).await?),
+            (ProviderKind::Local, _) => {
+                let applied = self.local()?.set_network(name, settings).await?;
+                self.record_network(name, settings)?;
+                Ok(applied)
+            }
             (kind, _) => Err(Error::Unsupported {
                 provider: kind,
                 op: "network settings (they are kept by the machine a sandbox runs on)".into(),
             }),
         }
+    }
+
+    /// Keeps `settings` in sandbox `name`'s state file, for its forks.
+    fn record_network(
+        &self,
+        name: &str,
+        settings: &cua_vmm::network::NetworkSettings,
+    ) -> Result<()> {
+        let mut fields = Map::new();
+        fields.insert(
+            crate::state::NETWORK_KEY.into(),
+            serde_json::to_value(settings)?,
+        );
+        self.inner.state.update(name, fields)
     }
 
     /// What sandbox `name` tried to reach and its network rules refused,
@@ -2517,7 +2674,7 @@ impl Sandboxes {
                 rt.stop(name).await?;
                 let inst = rt.resume(name).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                self.inner.state.set_status(name, "running")?;
+                self.record_running(name)?;
                 // Restarted means answering, as a resume and a resize are
                 // waited for: a VM's resume returns while its guest boots.
                 self.wait_recorded_probes(name).await
@@ -2539,16 +2696,17 @@ impl Sandboxes {
                 let rt = self.local()?;
                 let inst = rt.resize(name, shape).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
+                self.inner.state.modify(name, |s| {
+                    let SandboxState::Local(l) = s;
                     if let Some(c) = shape.cpus {
                         l.cpu_count = Some(c);
                     }
                     if let Some(m) = shape.memory_mb {
                         l.memory_mb = Some(m);
                     }
-                    self.inner.state.save(&SandboxState::Local(l))?;
-                }
-                self.inner.state.set_status(name, "running")?;
+                    Ok(())
+                })?;
+                self.record_running(name)?;
                 self.wait_recorded_probes(name).await
             }
             (kind, s) => Err(Error::Unsupported {
@@ -2664,7 +2822,7 @@ impl Sandboxes {
                     if let Ok(ep) = rt.endpoints(name).await {
                         self.record_endpoints_map(name, &ep)?;
                     }
-                    return self.inner.state.set_status(name, "running");
+                    return self.record_running(name);
                 }
                 self.resume(name).await
             }
@@ -2728,6 +2886,27 @@ impl Sandboxes {
         self.inner.state.delete(name)
     }
 
+    /// Deletes the sandbox `r` names. Unlike [`Self::delete`] it never
+    /// touches another one whose record has the same name: a local instance
+    /// with no record of its own beside `aws:box` is `local:box`, and only
+    /// that instance goes.
+    pub async fn delete_ref(&self, r: &SandboxRef) -> Result<()> {
+        match (self.inner.state.load(r.name()), r) {
+            (Some(s), _) if state_ref(&s) == *r => self.delete(r.name()).await,
+            (Some(_), SandboxRef::Local { name }) => {
+                self.local()?.delete(name).await.map_err(|e| match e {
+                    crate::RuntimeError::NotFound(_) => Error::NotFound(r.to_string()),
+                    e => e.into(),
+                })?;
+                self.inner.state.remove_lease(name)?;
+                self.release_holds(name).await;
+                Ok(())
+            }
+            (None, SandboxRef::Local { name }) => self.delete(name).await,
+            _ => Err(Error::NotFound(r.to_string())),
+        }
+    }
+
     /// Extends a provider sandbox's lifetime.
     pub async fn keep_alive(&self, name: &str, duration: Duration) -> Result<()> {
         match self.kind_of(name)? {
@@ -2748,7 +2927,8 @@ impl Sandboxes {
     /// Sets a local sandbox's lifetime to `duration` from now, replacing
     /// any earlier one (shorter or longer). `on_expire`: what the daemon
     /// does then, `delete` (default) or `suspend`; `None` keeps the
-    /// sandbox's current choice.
+    /// sandbox's current choice. A lifetime that ends after the year 9999 is
+    /// refused: no reader could show it.
     pub fn set_local_expiry(
         &self,
         name: &str,
@@ -2760,7 +2940,12 @@ impl Sandboxes {
             .state
             .load_raw(name)
             .ok_or_else(|| Error::NotFound(name.into()))?;
-        let until = unix_now().saturating_add(duration.as_secs_f64().ceil() as u64);
+        let until = unix_now()
+            .checked_add(duration.as_secs_f64().ceil() as u64)
+            .filter(|at| *at <= MAX_EXPIRES_AT)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("a lifetime of {duration:?} is too long"))
+            })?;
         let mut fields = Map::new();
         fields.insert(EXPIRES_AT_FIELD.into(), Value::from(until));
         let action = on_expire
@@ -2775,21 +2960,14 @@ impl Sandboxes {
     }
 
     /// When a local sandbox expires ([`Self::set_local_expiry`]), if it has
-    /// a lifetime.
+    /// a lifetime. One recorded past the year 9999 never ends: none.
     pub fn local_expiry(&self, name: &str) -> Option<(std::time::SystemTime, LocalExpiry)> {
-        let raw = self.inner.state.load_raw(name)?;
-        let at = raw.get(EXPIRES_AT_FIELD)?.as_u64()?;
-        let action = raw
-            .get(ON_EXPIRE_FIELD)
-            .and_then(Value::as_str)
-            .and_then(LocalExpiry::parse)
-            .unwrap_or_default();
-        Some((std::time::UNIX_EPOCH + Duration::from_secs(at), action))
+        expiry_in(&self.inner.state.load_raw(name)?)
     }
 
     /// Local sandboxes whose lifetime ended at or before `now` and that are
-    /// not handled yet (a suspended one whose action was `suspend` is
-    /// done), with what to do to each.
+    /// not handled yet (one that is off already and whose action is `suspend`
+    /// is done), with what to do to each.
     pub fn expired_local(&self, now: std::time::SystemTime) -> Vec<(String, LocalExpiry)> {
         self.inner
             .state
@@ -2798,27 +2976,74 @@ impl Sandboxes {
             .filter(|s| provider_of(s) == ProviderKind::Local)
             .filter_map(|s| {
                 let (at, action) = self.local_expiry(s.name())?;
-                let done = action == LocalExpiry::Suspend && s.status() == "suspended";
+                let done = action == LocalExpiry::Suspend && is_off(&s);
                 (at <= now && !done).then(|| (s.name().to_string(), action))
             })
             .collect()
     }
 
-    /// Clears a local sandbox's lifetime (after a `suspend` expiry was
-    /// resumed, for example).
-    pub fn clear_local_expiry(&self, name: &str) -> Result<()> {
-        let Some(mut raw) = self.inner.state.load_raw(name) else {
-            return Ok(());
-        };
-        raw.remove(EXPIRES_AT_FIELD);
-        raw.remove(ON_EXPIRE_FIELD);
-        let state: SandboxState = serde_json::from_value(Value::Object(raw))?;
-        self.inner.state.save(&state)
+    /// Records that `name` was turned on. A lifetime that turned it off
+    /// ([`LocalExpiry::Suspend`]) has done its work and goes: kept, it would
+    /// turn the sandbox off again at once.
+    fn record_running(&self, name: &str) -> Result<()> {
+        self.inner.state.modify(name, |s| {
+            let was_off = is_off(s);
+            s.set_status("running");
+            let SandboxState::Local(l) = s;
+            if was_off
+                && let Some((at, LocalExpiry::Suspend)) = expiry_in(&l.extra)
+                && at <= std::time::SystemTime::now()
+            {
+                l.extra.remove(EXPIRES_AT_FIELD);
+                l.extra.remove(ON_EXPIRE_FIELD);
+            }
+            Ok(())
+        })
     }
+
+    /// Clears a local sandbox's lifetime.
+    pub fn clear_local_expiry(&self, name: &str) -> Result<()> {
+        self.inner.state.modify(name, |s| {
+            let SandboxState::Local(l) = s;
+            l.extra.remove(EXPIRES_AT_FIELD);
+            l.extra.remove(ON_EXPIRE_FIELD);
+            Ok(())
+        })
+    }
+}
+
+/// `timeout` from now. One too long for the clock (a caller's "no limit") is
+/// a very long wait.
+fn deadline_after(timeout: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now + FAR)
 }
 
 /// State-file field: when a local sandbox's lifetime ends (Unix seconds).
 const EXPIRES_AT_FIELD: &str = "expires_at_unix";
+/// The latest [`EXPIRES_AT_FIELD`]: 9999-12-31T23:59:59Z, the last second RFC
+/// 3339 can write and one every system clock can hold.
+const MAX_EXPIRES_AT: u64 = 253_402_300_799;
+/// The lifetime the fields of a state file record, if any.
+fn expiry_in(raw: &Map<String, Value>) -> Option<(std::time::SystemTime, LocalExpiry)> {
+    let at = raw
+        .get(EXPIRES_AT_FIELD)?
+        .as_u64()
+        .filter(|at| *at <= MAX_EXPIRES_AT)?;
+    let action = raw
+        .get(ON_EXPIRE_FIELD)
+        .and_then(Value::as_str)
+        .and_then(LocalExpiry::parse)
+        .unwrap_or_default();
+    Some((std::time::UNIX_EPOCH + Duration::from_secs(at), action))
+}
+
+/// Whether the record says it is suspended or stopped.
+fn is_off(s: &SandboxState) -> bool {
+    crate::PowerState::parse(s.status()).is_some_and(crate::PowerState::is_off)
+}
+
 /// State-file field: what happens then (`delete` or `suspend`).
 const ON_EXPIRE_FIELD: &str = "on_expire";
 
@@ -2863,6 +3088,14 @@ impl SandboxState {
     /// or `direct:<host:port>` for a remembered connection).
     pub fn sandbox_ref(&self) -> SandboxRef {
         state_ref(self)
+    }
+
+    /// Whether `other` records a sandbox in the same place: this machine,
+    /// the same provider, or by address.
+    pub(crate) fn shares_place(&self, other: &SandboxState) -> bool {
+        provider_of(self) == provider_of(other)
+            && contrib::contrib_of(self).map(|(word, _)| word)
+                == contrib::contrib_of(other).map(|(word, _)| word)
     }
 }
 
@@ -3000,6 +3233,14 @@ pub struct Sandbox {
     mgr: Sandboxes,
     name: String,
     ephemeral: bool,
+    /// Instance id from the state file when this handle was created or
+    /// connected (`None` for ephemeral handles and records without one).
+    instance_id: Option<String>,
+    /// For ephemeral sandboxes (no state file): whether this handle still needs
+    /// its first `Init` with `new_machine: true`, shared across clones.
+    ephemeral_needs_new_machine: Arc<AtomicBool>,
+    /// Serializes first-time `Init` across clones of an ephemeral handle.
+    ephemeral_init_lock: Arc<tokio::sync::Mutex<()>>,
     env_token: Option<String>,
     /// Token this process installed on a bootstrap-mode spacesd.
     bootstrap_token: Arc<std::sync::Mutex<Option<String>>>,
@@ -3292,39 +3533,151 @@ impl Sandbox {
         if held.is_some() && !delivered {
             return Ok(client);
         }
-        // A driver in bootstrap mode (no token yet, or an image that ignores
-        // the token the SDK delivered)
-        // accepts the first authenticated Init: install the held token (or
-        // a fresh one) so the sandbox is never left open, remember it, and
-        // reconnect with it. The capabilities are cached by the client.
+        // A driver that has not run `Init` since starting (bootstrap mode, an
+        // image that ignored the token the SDK delivered, or a restarted
+        // container/VM whose `InitState` is in-memory only) accepts `Init`:
+        // install the held token (or a fresh one) so the sandbox is never left
+        // open, remember it, and reconnect with it.
+        //
+        // Only send `new_machine: true` while the host record says this Space
+        // still needs its first identity (fresh create, warm-state resume or
+        // fork, or a record with no token yet). Reconnecting after a restart
+        // of an already-initialized Space sends `new_machine: false` so its
+        // `/etc/machine-id` and `machine-seal.key` are preserved.
         match client.capabilities().await {
             Ok(caps) if !caps.initialized => {}
-            _ => return Ok(client),
+            Ok(_) => {
+                // Already initialized (for example by a warm-pool claim, a
+                // runtime-side memory restore, or await-token-file mode): clear
+                // any pending flag so a later restart keeps this identity.
+                self.mark_machine_initialized()?;
+                return Ok(client);
+            }
+            Err(_) => return Ok(client),
         }
-        let token = held.unwrap_or_else(mint_env_token);
-        // A driver's first token makes it this Space's machine: it renews
-        // its per-machine secrets with fresh entropy. That matters when the
-        // guest was resumed from a memory snapshot other Spaces share (a
-        // macOS Space from its image's warm state is one: its driver waited
-        // for a token in that snapshot); on a cold boot nothing was sealed
-        // with the keys it replaces.
+        let initial_held = held.clone();
+        let may_need_new = self.needs_new_machine() || held.is_none();
+        let ephemeral_guard = if self.ephemeral && may_need_new {
+            Some(self.ephemeral_init_lock.lock().await)
+        } else {
+            None
+        };
+        let file_guard = if !self.ephemeral
+            && may_need_new
+            && self
+                .mgr
+                .state()
+                .load(&self.name)
+                .is_some_and(|s| self.state_matches_instance(&s))
+        {
+            Some(self.mgr.state().lock_init(&self.name).await?)
+        } else {
+            None
+        };
+        // Re-read under the lock in case another caller (e.g. a concurrent
+        // daemon or `--embedded` connection) finished first-time `Init` while
+        // we waited.
+        let held = if self.ephemeral {
+            self.token()
+        } else {
+            self.token().or_else(|| {
+                let s = self.mgr.state().load(&self.name)?;
+                if !self.state_matches_instance(&s) {
+                    return None;
+                }
+                let SandboxState::Local(l) = s;
+                l.extra
+                    .get("env_token")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        };
+        let new_machine = self.needs_new_machine() || held.is_none();
+        let token = held.clone().unwrap_or_else(mint_env_token);
+        let client = if initial_held != held {
+            *self.bootstrap_token.lock().unwrap() = Some(token.clone());
+            self.env_connect(&o, Some(token.clone())).await?
+        } else {
+            client
+        };
+        if held.is_some() && !delivered {
+            return Ok(client);
+        }
+        if may_need_new && !new_machine {
+            // Another caller finished first-time initialization while we waited.
+            if let Ok(caps) = client.refresh_capabilities().await
+                && caps.initialized
+            {
+                return Ok(client);
+            }
+            client
+                .init(cua_spacesd_client::pb::InitRequest {
+                    token: token.clone(),
+                    new_machine: false,
+                    ..Default::default()
+                })
+                .await?;
+            drop(file_guard);
+            drop(ephemeral_guard);
+            return self.env_connect(&o, Some(token)).await;
+        }
         client
             .init(cua_spacesd_client::pb::InitRequest {
                 token: token.clone(),
-                new_machine: true,
-                entropy: (0..64).map(|_| rand::random::<u8>()).collect(),
+                new_machine,
+                entropy: if new_machine {
+                    (0..64).map(|_| rand::random::<u8>()).collect()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             })
             .await?;
         *self.bootstrap_token.lock().unwrap() = Some(token.clone());
-        if !self.ephemeral {
-            let mut m = Map::new();
-            m.insert("env_token".into(), Value::String(token.clone()));
+        if self.ephemeral {
+            self.ephemeral_needs_new_machine
+                .store(false, Ordering::Release);
+        } else {
             let state = self.mgr.state();
-            state.update(&self.name, m)?;
+            state.record_initialized(&self.name, Some(&token), self.instance_id.as_deref())?;
             state.restrict(&self.name)?;
         }
+        drop(file_guard);
+        drop(ephemeral_guard);
         self.env_connect(&o, Some(token)).await
+    }
+
+    fn state_matches_instance(&self, state: &SandboxState) -> bool {
+        match (
+            self.instance_id.as_deref().filter(|id| !id.is_empty()),
+            state.instance_id(),
+        ) {
+            (Some(want), Some(got)) => want == got,
+            _ => true,
+        }
+    }
+
+    pub(super) fn needs_new_machine(&self) -> bool {
+        if self.ephemeral {
+            self.ephemeral_needs_new_machine.load(Ordering::Acquire)
+        } else {
+            self.mgr
+                .state()
+                .load(&self.name)
+                .is_some_and(|s| self.state_matches_instance(&s) && s.needs_new_machine())
+        }
+    }
+
+    pub(super) fn mark_machine_initialized(&self) -> Result<()> {
+        if self.ephemeral {
+            self.ephemeral_needs_new_machine
+                .store(false, Ordering::Release);
+            Ok(())
+        } else {
+            self.mgr
+                .state()
+                .clear_needs_new_machine(&self.name, self.instance_id.as_deref())
+        }
     }
 
     /// Whether this sandbox has no cua-spacesd to reach: it declares no
@@ -3483,7 +3836,7 @@ impl Sandbox {
     /// (any status: the desktop may still be starting), for at most
     /// `timeout`. Fails fast when the instance exits.
     pub async fn wait_spacesd(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let mut last: String;
         // A token written into the guest just now (a microVM restored from
         // a snapshot, a claim's token file) takes the driver a moment to
@@ -3623,7 +3976,7 @@ impl Sandbox {
 
     /// Waits until every probe passes or `timeout` elapses.
     pub async fn wait_ready(&self, probes: &[Probe], timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         for probe in probes {
             let mut unreachable = cua_vmm::probe::UnreachableGate::default();
             loop {
@@ -3709,14 +4062,14 @@ impl Sandbox {
                 .mgr
                 .inner
                 .http
-                .request("GET", &ep.url_for(path), &ep.headers, None, per_try)
+                .get_status(&ep.url_for(path), &ep.headers, per_try)
                 .await;
             let passed = match (resp, want) {
                 // Through the provider's proxy a TCP probe means the port's
                 // server answers (the proxy's own errors are 5xx).
-                (Ok(r), None) => r.status < 500,
-                (Ok(r), Some(Some(s))) => r.status == s,
-                (Ok(r), Some(None)) => (200..300).contains(&r.status),
+                (Ok(got), None) => got < 500,
+                (Ok(got), Some(Some(s))) => got == s,
+                (Ok(got), Some(None)) => (200..300).contains(&got),
                 (Err(_), _) => false,
             };
             return passed.into();
@@ -3728,19 +4081,19 @@ impl Sandbox {
                     .unwrap_or(ProbeTry::NotYet);
             }
             (Probe::Tcp(_), Ok(PortTarget::Url(url))) => self
-                .http_get(&url, per_try)
+                .http_status(&url, per_try)
                 .await
-                .is_ok_and(|r| r.status < 500),
+                .is_ok_and(|got| got < 500),
             (Probe::Http { path, status, .. }, Ok(target)) => {
                 let base = match target {
                     PortTarget::Addr { host, port } => format!("http://{}", host_port(&host, port)),
                     PortTarget::Url(u) => u,
                 };
                 let url = format!("{}{}", base.trim_end_matches('/'), path);
-                match self.http_get(&url, per_try).await {
-                    Ok(r) => match status {
-                        Some(s) => r.status == *s,
-                        None => (200..300).contains(&r.status),
+                match self.http_status(&url, per_try).await {
+                    Ok(got) => match status {
+                        Some(s) => got == *s,
+                        None => (200..300).contains(&got),
                     },
                     Err(_) => false,
                 }
@@ -3750,12 +4103,8 @@ impl Sandbox {
         passed.into()
     }
 
-    async fn http_get(&self, url: &str, timeout: Duration) -> Result<HttpResponse> {
-        self.mgr
-            .inner
-            .http
-            .request("GET", url, &[], None, timeout)
-            .await
+    async fn http_status(&self, url: &str, timeout: Duration) -> Result<u16> {
+        self.mgr.inner.http.get_status(url, &[], timeout).await
     }
 
     /// Status from the provider.
@@ -3842,25 +4191,26 @@ impl Sandbox {
 
     /// Deletes: removes the instance, and the state file.
     pub async fn delete(self) -> Result<()> {
+        let state = &self.mgr.inner.state;
         match &self.target {
             Target::Local { .. } => {
                 match self.mgr.local()?.delete(&self.name).await {
                     Ok(()) | Err(crate::RuntimeError::NotFound(_)) => {}
                     Err(e) => return Err(e.into()),
                 }
-                self.mgr.inner.state.delete(&self.name)?;
-                self.mgr.inner.state.remove_lease(&self.name)?;
+                state.delete_ref(&self.sandbox_ref())?;
+                state.remove_lease(&self.name)?;
                 self.mgr.release_holds(&self.name).await;
             }
             Target::Direct { .. } => {
                 if !self.ephemeral {
-                    self.mgr.inner.state.delete(&self.name)?;
+                    state.delete_ref(&self.sandbox_ref())?;
                 }
             }
             Target::Contrib { provider, instance } => {
                 provider.0.delete(&instance.id).await?;
                 if !self.ephemeral {
-                    self.mgr.inner.state.delete(&self.name)?;
+                    state.delete_ref(&self.sandbox_ref())?;
                 }
             }
         }
@@ -4149,6 +4499,14 @@ impl Tunnel {
     ///   `/tunnel` WebSocket, when the driver advertises `tunnel.forward`;
     ///   without it: [`Error::Unsupported`].
     pub async fn forward(&self, port: u16) -> Result<Forward> {
+        self.forward_while(port, Arc::new(|| Box::pin(async { true })))
+            .await
+    }
+
+    /// [`Self::forward`] for as long as `gate` says the published port still
+    /// is this sandbox's: the host may give the port of a sandbox that ended
+    /// to another one.
+    pub async fn forward_while(&self, port: u16, gate: ForwardGate) -> Result<Forward> {
         if port == 0 {
             return Err(Error::InvalidArgument("guest port must be 1-65535".into()));
         }
@@ -4156,7 +4514,7 @@ impl Tunnel {
             Target::Local { endpoints, .. } if !endpoints.ports.contains_key(&port) => {
                 self.forward_unpublished(port).await
             }
-            Target::Local { .. } => self.forward_tcp(port).await,
+            Target::Local { .. } => self.forward_tcp(port, gate).await,
             Target::Direct { .. } => {
                 let env = self.sandbox.spacesd().await?;
                 self.forward_env(&env, port).await
@@ -4210,18 +4568,10 @@ impl Tunnel {
     }
 
     /// A loopback HTTP proxy to a provider's URL for a guest port, adding
-    /// its access headers to every request.
+    /// its access headers to every request it lets through
+    /// ([`crate::proxy::Callers::Local`]).
     async fn forward_proxy(&self, port: u16, ep: ServiceEndpoint) -> Result<Forward> {
-        let router = move |pq: &str| -> crate::proxy::RouteFuture {
-            let route = crate::proxy::ProxyRoute {
-                url: crate::proxy::join_url(&ep.url, pq),
-                headers: ep.headers.clone(),
-            };
-            Box::pin(async move { crate::proxy::RouteDecision::Forward(route) })
-        };
-        let proxy =
-            crate::proxy::HttpProxy::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::new(router))
-                .await?;
+        let proxy = crate::proxy::forward_to(ep.url, ep.headers).await?;
         let local = proxy.local_addr();
         Ok(Forward {
             guest_port: port,
@@ -4261,7 +4611,7 @@ impl Tunnel {
         }
     }
 
-    async fn forward_tcp(&self, port: u16) -> Result<Forward> {
+    async fn forward_tcp(&self, port: u16, gate: ForwardGate) -> Result<Forward> {
         match self.sandbox.port(port)? {
             PortTarget::Url(_) => Err(Error::Unsupported {
                 provider: self.sandbox.provider(),
@@ -4274,17 +4624,7 @@ impl Tunnel {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let local = listener.local_addr()?;
                 let target = host_port(&host, target_port);
-                let task = tokio::spawn(async move {
-                    while let Ok((mut inbound, _)) = listener.accept().await {
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            if let Ok(mut outbound) = TcpStream::connect(&target).await {
-                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
-                                    .await;
-                            }
-                        });
-                    }
-                });
+                let task = tokio::spawn(relay_tcp(listener, target, gate));
                 Ok(Forward {
                     guest_port: port,
                     local_addr: Some(local),
@@ -4296,6 +4636,31 @@ impl Tunnel {
                 })
             }
         }
+    }
+}
+
+/// Whether a forward may still connect to its target, asked for every
+/// connection ([`Tunnel::forward_while`]).
+pub type ForwardGate =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+
+/// Splices each connection of `listener` to `target` until the task is
+/// aborted. One that `gate` does not let through is closed.
+async fn relay_tcp<L: Listener<Conn = TcpStream> + Sync>(
+    listener: L,
+    target: String,
+    gate: ForwardGate,
+) {
+    loop {
+        let mut inbound = accept(&listener, "local port forward").await;
+        let (target, open) = (target.clone(), gate());
+        tokio::spawn(async move {
+            if open.await
+                && let Ok(mut outbound) = TcpStream::connect(&target).await
+            {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            }
+        });
     }
 }
 
@@ -4446,6 +4811,44 @@ fn local_env_token(o: &CreateOptions) -> Option<String> {
 }
 
 #[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use cua_spacesd_client::accept::FailFirst;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn failed_accepts_do_not_stop_a_port_forward() {
+        let guest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = guest.local_addr().unwrap().to_string();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local.local_addr().unwrap();
+        let errors = [
+            std::io::ErrorKind::ConnectionAborted.into(),
+            std::io::Error::other("too many open files"),
+        ];
+        let forward = tokio::spawn(relay_tcp(
+            FailFirst::new(local, errors),
+            target,
+            Arc::new(|| Box::pin(async { true })),
+        ));
+        for _ in 0..2 {
+            let exchange = async {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let (mut served, _) = guest.accept().await.unwrap();
+                let mut got = [0u8; 4];
+                served.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"ping");
+            };
+            tokio::time::timeout(Duration::from_secs(5), exchange)
+                .await
+                .unwrap();
+        }
+        forward.abort();
+    }
+}
+
+#[cfg(test)]
 mod readiness_tests {
     use super::*;
     use std::io::{Error as IoError, ErrorKind};
@@ -4540,6 +4943,25 @@ mod placement_tests {
 
     fn opts(provider: ProviderKind, image: &str) -> CreateOptions {
         CreateOptions::new(provider, image)
+    }
+
+    #[test]
+    fn strip_backend_prefix_removes_local_selectors_only() {
+        assert_eq!(
+            strip_backend_prefix(" vm:123456789012.dkr.ecr.us-east-1.amazonaws.com/app:1 "),
+            "123456789012.dkr.ecr.us-east-1.amazonaws.com/app:1"
+        );
+        assert_eq!(strip_backend_prefix("container:ghcr.io/a/b"), "ghcr.io/a/b");
+        assert_eq!(strip_backend_prefix("docker:python:3.12"), "python:3.12");
+        assert_eq!(
+            strip_backend_prefix("lume:ghcr.io/trycua/macos:26"),
+            "ghcr.io/trycua/macos:26"
+        );
+        assert_eq!(strip_backend_prefix("vm://example"), "vm://example");
+        assert_eq!(
+            strip_backend_prefix("localhost:5000/a/b"),
+            "localhost:5000/a/b"
+        );
     }
 
     #[test]
