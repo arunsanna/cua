@@ -412,12 +412,8 @@ impl DesktopBackend for LinuxBackend {
                 context
                     .get_files()
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|file| {
-                        file.strip_prefix("file://")
-                            .map(str::to_owned)
-                            .unwrap_or(file)
-                    })
+                    .iter()
+                    .filter_map(|uri| crate::file_uri::to_path(uri))
                     .collect()
             } else {
                 Vec::new()
@@ -455,7 +451,10 @@ impl DesktopBackend for LinuxBackend {
             }
             if !files.is_empty() {
                 contents.push(ClipboardContent::Files(
-                    files.iter().map(|path| format!("file://{path}")).collect(),
+                    files
+                        .iter()
+                        .map(|path| crate::file_uri::from_path(path))
+                        .collect(),
                 ));
             }
             let image_png = match image_png {
@@ -555,7 +554,7 @@ impl DesktopBackend for LinuxBackend {
                 Ok(pid)
             }
             AppSpecData::AppId(name) | AppSpecData::Name(name) => {
-                let registry = self.bundle.driver.registry().clone();
+                let registry = self.bundle.driver.clone();
                 let arguments = serde_json::json!({
                     "name": name,
                     "additional_arguments": request.args,
@@ -757,7 +756,7 @@ impl DesktopBackend for LinuxBackend {
         }
     }
 
-    fn driver(&self) -> Option<Arc<cua_driver_core::driver_surface::DriverSurface>> {
+    fn driver(&self) -> Option<Arc<cua_driver_core::wire::Wire>> {
         Some(self.bundle.driver.clone())
     }
 

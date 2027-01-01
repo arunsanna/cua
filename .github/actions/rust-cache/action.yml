@@ -15,9 +15,8 @@ description: >-
   failed), which left the cache empty. When sccache cannot start, cargo simply
   compiles.
 
-  The sccache summary (hit rate, hits, misses, cache size against its cap) is
-  printed at the end of every job by the "Post Run mozilla-actions/sccache-action"
-  step and appears as a "sccache stats" annotation on the run.
+  Read the sccache summary in rust-cache-save when using save-always.
+  Otherwise use the "Post Run mozilla-actions/sccache-action" step.
 
   Do not use this action in release builds that must be reproducible from
   scratch; those keep their own explicit cache settings.
@@ -195,11 +194,11 @@ runs:
     - name: Install sccache
       if: inputs.preload != 'true'
       continue-on-error: true
-      uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
     - name: Restore the sccache directory
       id: restore
       if: steps.plan.outputs.save != 'true' || inputs.save-always == 'true'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}
@@ -207,7 +206,7 @@ runs:
     - name: Restore and later save the sccache directory
       id: restore-save
       if: steps.plan.outputs.save == 'true' && inputs.save-always != 'true'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}

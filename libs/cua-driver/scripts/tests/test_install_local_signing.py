@@ -260,12 +260,12 @@ def test_macos_local_launchagent_invokes_bundle_executable() -> None:
     assert plist["ProgramArguments"] == ["$BIN_TARGET", "serve"]
 
 
-def test_sign_local_bundle_signs_launch_helper_before_outer_app(tmp_path: Path) -> None:
+def test_sign_local_bundle_signs_nested_binaries_before_outer_app(tmp_path: Path) -> None:
     app = tmp_path / "CuaDriverLocal.app"
     helper = app / "Contents/Helpers/cua-launch-helper"
     driver = app / "Contents/MacOS/cua-driver-local"
-    theme = app / "Contents/MacOS/cua-cursor-theme"
-    for path in (helper, driver, theme):
+    nested = app / "Contents/MacOS/nested-tool"
+    for path in (helper, driver, nested):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"bin")
         path.chmod(0o755)
@@ -285,7 +285,7 @@ def test_sign_local_bundle_signs_launch_helper_before_outer_app(tmp_path: Path) 
         f"20 --force --options runtime,library --identifier com.trycua.driver.launch-helper "
         f"--sign ABCDEF {helper}"
     )
-    assert calls[1] == f"20 --force --sign ABCDEF {theme}"
+    assert calls[1] == f"20 --force --sign ABCDEF {nested}"
     assert calls[2] == f"20 --force --sign ABCDEF {app}"
 
 

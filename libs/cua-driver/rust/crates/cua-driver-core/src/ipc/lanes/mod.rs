@@ -150,6 +150,25 @@ pub struct Lines<R> {
     reader: R,
     partial: Vec<u8>,
     limit: usize,
+    /// The next bytes still belong to a line already reported as too long.
+    skipping: bool,
+}
+
+/// What a client sent on one line.
+#[derive(Debug, PartialEq)]
+pub enum Input {
+    Line(Vec<u8>),
+    /// The line reached the limit. None of it is kept.
+    TooLong,
+}
+
+/// The reply to [`Input::TooLong`]. The id is in the line nobody kept.
+pub fn too_long() -> Response {
+    Response::error(
+        Value::Null,
+        -32600,
+        format!("Request exceeds {MAX_COMMAND} bytes. Nothing was run. Send it in smaller parts."),
+    )
 }
 
 impl<R: AsyncBufRead + Unpin> Lines<R> {
@@ -158,6 +177,7 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
             reader,
             partial: Vec::new(),
             limit,
+            skipping: false,
         }
     }
 
@@ -165,20 +185,39 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         self.reader
     }
 
+    /// The next line from a peer that keeps to the limit.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
-        let room = self.limit - self.partial.len();
-        let n = (&mut self.reader)
-            .take(room as u64)
-            .read_until(b'\n', &mut self.partial)
-            .await?;
-        if n == 0 && self.partial.is_empty() {
-            return Ok(None);
+        Ok(match self.next_input().await? {
+            Some(Input::Line(line)) => Some(line),
+            Some(Input::TooLong) => bail!("oversized control line"),
+            None => None,
+        })
+    }
+
+    /// The next line from a client that may exceed the limit. The line after
+    /// one that is too long is read from its start.
+    pub async fn next_input(&mut self) -> Result<Option<Input>> {
+        loop {
+            let room = self.limit - self.partial.len();
+            (&mut self.reader)
+                .take(room as u64)
+                .read_until(b'\n', &mut self.partial)
+                .await?;
+            let ended = self.partial.last() == Some(&b'\n');
+            if !ended && self.partial.len() < self.limit {
+                ensure!(self.partial.is_empty(), "truncated control line");
+                return Ok(None);
+            }
+            let line = std::mem::take(&mut self.partial);
+            if std::mem::replace(&mut self.skipping, !ended) {
+                continue;
+            }
+            return Ok(Some(if ended {
+                Input::Line(line)
+            } else {
+                Input::TooLong
+            }));
         }
-        ensure!(
-            self.partial.last() == Some(&b'\n'),
-            "truncated or oversized control line"
-        );
-        Ok(Some(std::mem::take(&mut self.partial)))
     }
 }
 
@@ -261,10 +300,14 @@ pub async fn acknowledge(
     let mapping = "scm_rights";
     #[cfg(windows)]
     let mapping = frames.handle.wire_id().to_string();
-    let ack = DaemonResponse::ok(json!({
+    let mut fields = json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
-    }));
-    let ack = line(&ack, MAX_COMMAND)?;
+    });
+    let documents = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+    if !documents.is_empty() {
+        fields["exclusion_documents"] = json!(documents);
+    }
+    let ack = line(&DaemonResponse::ok(fields), MAX_COMMAND)?;
     #[cfg(unix)]
     os::send(writer.as_ref(), &frames.handle, &ack).await?;
     #[cfg(windows)]
@@ -305,10 +348,19 @@ impl<R: AsyncBufRead + Unpin> Receiver<R> {
     }
 }
 
+// A local CLI or MCP proxy cannot inspect native recipients. Refuse an
+// older or differently configured daemon before forwarding a single tool.
+fn require_exclusions(required: &[String], acknowledgement: &Value) -> Result<()> {
+    let enforced = acknowledgement["exclusion_documents"].as_array();
+    ensure!(required.iter().all(|id| enforced.is_some_and(|ids|
+        ids.iter().any(|item| item.as_str() == Some(id.as_str()))
+    )), "The daemon does not enforce the configured application exclusions. Start it with the same policy file.");
+    Ok(())
+}
+
 impl Client {
-    /// None only for an older daemon's positive, unversioned session ack.
-    /// Never downgrade on an auth error, a malformed ack or a partial call.
-    pub async fn connect(path: &str, surface: Surface) -> Result<Option<Self>> {
+    /// Refuses a daemon from before this protocol instead of downgrading.
+    pub async fn connect(path: &str, surface: Surface) -> Result<Self> {
         let stream = LocalIpcStream::connect(path, ConnectPolicy::STARTUP).await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(4),
@@ -318,35 +370,11 @@ impl Client {
         .context("daemon session acknowledgement timed out")?
     }
 
-    async fn open(stream: LocalIpcStream, surface: Surface) -> Result<Option<Self>> {
+    async fn open(mut stream: LocalIpcStream, surface: Surface) -> Result<Self> {
+        // Ask for the pipe server's kernel session before splitting the stream.
         #[cfg(windows)]
-        {
-            // Query the pipe server's kernel session before splitting the stream,
-            // but defer raising any query error until after the legacy unversioned
-            // ack check so pre-v1 daemons still downgrade cleanly.
-            let server_session = os::pipe_server_session_id(&stream.0);
-            Self::open_with_session(stream, surface, server_session).await
-        }
-        #[cfg(unix)]
-        {
-            Self::open_inner(stream, surface).await
-        }
-    }
-
-    #[cfg(windows)]
-    async fn open_with_session(
-        stream: LocalIpcStream,
-        surface: Surface,
-        server_session: Result<u32>,
-    ) -> Result<Option<Self>> {
-        Self::open_inner(stream, surface, server_session).await
-    }
-
-    async fn open_inner(
-        mut stream: LocalIpcStream,
-        surface: Surface,
-        #[cfg(windows)] server_session: Result<u32>,
-    ) -> Result<Option<Self>> {
+        let server_session =
+            os::pipe_server_session_id(&stream.0).context("could not resolve daemon session id")?;
         let begin = json!({"method":"session_begin","args":Hello{version:VERSION, surface}});
         send(&mut stream, &begin).await?;
         #[cfg(unix)]
@@ -372,10 +400,12 @@ impl Client {
             result["session_begin"] == true,
             "invalid session acknowledgement"
         );
-        if result.get("version").is_none() {
-            return Ok(None);
-        }
-        ensure!(result["version"] == VERSION, "incompatible daemon protocol");
+        ensure!(
+            result["version"] == VERSION,
+            "the running daemon speaks another protocol version. Stop it with `cua-driver stop` and retry"
+        );
+        let required = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+        require_exclusions(&required, &result)?;
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");
         #[cfg(unix)]
@@ -387,16 +417,15 @@ impl Client {
                     .as_str()
                     .context("missing frame mapping")?,
             )?;
-            let server_session = server_session.context("could not resolve daemon session id")?;
             Some(os::ReadHandle::for_session(id, server_session))
         };
         let frames = handle.as_ref().map(FrameReader::open).transpose()?;
-        Ok(Some(Self {
+        Ok(Self {
             session,
             frames,
             reader,
             writer,
-        }))
+        })
     }
 }
 

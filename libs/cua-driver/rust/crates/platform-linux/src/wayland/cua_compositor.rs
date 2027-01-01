@@ -15,7 +15,8 @@ use crate::input::Request;
 use crate::routes::Outcome;
 use crate::x11::WindowInfo;
 use anyhow::Context as _;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::drag_path::DragPath;
+use cua_driver_core::image_utils::RgbaFrame;
 use std::time::Duration;
 
 // ── Nested cua-compositor injection ────────────────────────────────────────
@@ -132,27 +133,24 @@ pub(super) fn inject_scroll_desktop(
     inject_send(req, &inject_scroll_desktop_lines(x, y, direction, amount)?)
 }
 
-/// Desktop drag lines for the nested compositor: move to `from`, press,
-/// `steps` motions toward `to` ending on it, release there. The compositor
-/// hit-tests the press like a desktop click and keeps the motions and the
-/// release on the pressed surface.
-fn inject_drag_desktop_lines(
-    from: (i32, i32),
-    to: (i32, i32),
-    steps: u32,
-    btn: u32,
-) -> Vec<String> {
-    let n = steps.clamp(1, MAX_DRAG_STEPS);
+/// Desktop drag lines for the nested compositor: move to the first waypoint,
+/// press, drag continuously through every waypoint ending on the last, release
+/// there. The compositor hit-tests the press like a desktop click and keeps the
+/// motions and the release on the pressed surface.
+fn inject_drag_desktop_lines(waypoints: &[(i32, i32)], steps: u32, btn: u32) -> Vec<String> {
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let steps = steps.clamp(1, MAX_DRAG_STEPS) as usize;
+    let path = DragPath::through(waypoints.iter().copied().map(exact).collect(), steps);
+    let from = (path.start().0.round() as i64, path.start().1.round() as i64);
+    let to = (path.end().0.round() as i64, path.end().1.round() as i64);
     let mut lines = vec![
         format!("n {} {}", from.0, from.1),
         format!("p {} {} {btn} 1", from.0, from.1),
     ];
-    lines.extend((1..=n).map(|s| {
-        let t = f64::from(s) / f64::from(n);
-        let x = f64::from(from.0) + (f64::from(to.0) - f64::from(from.0)) * t;
-        let y = f64::from(from.1) + (f64::from(to.1) - f64::from(from.1)) * t;
-        format!("n {} {}", x.round() as i64, y.round() as i64)
-    }));
+    lines.extend(
+        path.points()
+            .map(|(x, y)| format!("n {} {}", x.round() as i64, y.round() as i64)),
+    );
     lines.push(format!("p {} {} {btn} 0", to.0, to.1));
     lines
 }
@@ -161,13 +159,12 @@ fn inject_drag_desktop_lines(
 /// line after the press still sends the release, so no button stays held.
 pub(super) fn inject_drag_desktop(
     req: Request<'_>,
-    from: (i32, i32),
-    to: (i32, i32),
+    waypoints: &[(i32, i32)],
     steps: u32,
     duration_ms: u64,
     btn: u32,
 ) -> anyhow::Result<()> {
-    let lines = inject_drag_desktop_lines(from, to, steps, btn);
+    let lines = inject_drag_desktop_lines(waypoints, steps, btn);
     let [start, press, motions @ .., release] = lines.as_slice() else {
         unreachable!()
     };
@@ -647,26 +644,54 @@ pub struct InjectDrag {
     pub idx: usize,
     pub x_button: u8,
     pub path: Vec<(f64, f64)>,
+    pub duration_ms: u64,
     pub steps: usize,
 }
 
+/// Every motion of `drags` as (when it is due after the press, step, index of
+/// its drag), in sending order: each drag spreads its own steps over its own
+/// duration, and motions due together alternate between the drags.
+fn drag_schedule(drags: &[InjectDrag]) -> Vec<(Duration, usize, usize)> {
+    let mut motions = Vec::new();
+    for (i, d) in drags.iter().enumerate() {
+        let steps = d.steps.max(d.path.len().saturating_sub(1)).max(1);
+        let duration = Duration::from_millis(d.duration_ms);
+        motions.extend((1..=steps).map(|s| (duration.mul_f64(s as f64 / steps as f64), s, i)));
+    }
+    motions.sort_unstable();
+    motions
+}
+
 /// Run N pointer drags concurrently on their target windows: each cursor presses
-/// at its start, glides through its (interleaved) waypoints, and releases. This
-/// is true multi-cursor — each `idx` is an independent cursor in the compositor.
+/// at its start, glides through its (interleaved) waypoints over its duration,
+/// and releases. This is true multi-cursor — each `idx` is an independent
+/// cursor in the compositor.
 pub fn inject_parallel_drags(req: Request<'_>, drags: &[InjectDrag]) -> anyhow::Result<()> {
     if drags.is_empty() {
         return Ok(());
     }
-    let paths = drags
+    run_drags(req, InjectSocket::open(req)?, drags)
+}
+
+fn run_drags(
+    req: Request<'_>,
+    socket: InjectSocket<'_>,
+    drags: &[InjectDrag],
+) -> anyhow::Result<()> {
+    let samples: Vec<Vec<(f64, f64)>> = drags
         .iter()
-        .map(|d| crate::input::DragPath::new(&d.path))
+        .map(|d| {
+            // Validate non-empty finite coordinates before starting any press.
+            crate::input::Polyline::new(&d.path)?;
+            Ok(DragPath::through(d.path.clone(), d.steps)
+                .points()
+                .collect())
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let max_steps = drags
-        .iter()
-        .map(|d| d.steps.max(1))
-        .max()
-        .unwrap_or_default();
-    InjectSocket::open(req)?.gesture(|socket| {
+    let schedule = drag_schedule(drags);
+    let longest = schedule.last().map(|&(due, ..)| due).unwrap_or_default();
+    socket.gesture(|socket| {
+        socket.end = req.deadline(longest + Duration::from_secs(5));
         for d in drags {
             let (x, y) = d.path[0];
             socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
@@ -678,11 +703,12 @@ pub fn inject_parallel_drags(req: Request<'_>, drags: &[InjectDrag]) -> anyhow::
             );
             socket.press(&format!("{button} 1"), format!("{button} 0"))?;
         }
-        for s in 1..=max_steps {
-            for (d, path) in drags.iter().zip(&paths) {
-                let (x, y) = path.at(s as f64 / d.steps.max(1) as f64);
-                socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
-            }
+        let pressed = std::time::Instant::now();
+        for (due, step, i) in schedule {
+            req.pause(due.saturating_sub(pressed.elapsed()));
+            let d = &drags[i];
+            let (x, y) = samples[i][step - 1];
+            socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
         }
         Ok(())
     })
@@ -692,8 +718,8 @@ pub fn inject_parallel_drags(req: Request<'_>, drags: &[InjectDrag]) -> anyhow::
 pub fn inject_drag(
     req: Request<'_>,
     target_pid: u32,
-    from: (f64, f64),
-    to: (f64, f64),
+    path: Vec<(f64, f64)>,
+    duration_ms: u64,
     steps: usize,
     x_button: u8,
 ) -> anyhow::Result<()> {
@@ -704,7 +730,8 @@ pub fn inject_drag(
             app_id,
             idx: 0,
             x_button,
-            path: vec![from, to],
+            path,
+            duration_ms,
             steps,
         }],
     )
@@ -730,9 +757,8 @@ impl WaylandCompositor for Adapter {
         })
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
         super::cua_compositor_capture::capture(id, pid)
-            .map(CapturedImage::Rgba)
             .map_err(|error| surface_identity_unproven(id, format!("cua-compositor: {error:#}")))
             .into()
     }
@@ -896,7 +922,7 @@ mod tests {
     #[test]
     fn desktop_drag_sends_press_motions_and_release_at_the_endpoints() {
         assert_eq!(
-            inject_drag_desktop_lines((10, 20), (50, -20), 4, 272),
+            inject_drag_desktop_lines(&[(10, 20), (50, -20)], 4, 272),
             vec![
                 "n 10 20",
                 "p 10 20 272 1",
@@ -909,8 +935,13 @@ mod tests {
         );
         // Zero steps still reaches the endpoint before the release.
         assert_eq!(
-            inject_drag_desktop_lines((1, 2), (3, 4), 0, 273),
+            inject_drag_desktop_lines(&[(1, 2), (3, 4)], 0, 273),
             vec!["n 1 2", "p 1 2 273 1", "n 3 4", "p 3 4 273 0"]
+        );
+        // Multi-point drags press once, visit every interior waypoint, and release once.
+        assert_eq!(
+            inject_drag_desktop_lines(&[(0, 0), (10, 0), (10, 10)], 2, 272),
+            vec!["n 0 0", "p 0 0 272 1", "n 10 0", "n 10 10", "p 10 10 272 0",]
         );
     }
 
@@ -936,32 +967,95 @@ mod tests {
         );
     }
 
-    #[test]
-    fn abandoned_drag_releases_only_the_pressed_buttons_on_a_clean_socket() {
-        use std::io::{BufReader, Write};
-        use std::os::unix::net::UnixListener;
-        use std::time::Duration;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("input");
-        let listener = UnixListener::bind(&path).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
+    /// A control socket that takes `connections` clients one after another,
+    /// answers every line `ok`, and returns when each line arrived.
+    fn fake_compositor(
+        path: &std::path::Path,
+        connections: usize,
+    ) -> std::thread::JoinHandle<Vec<(std::time::Instant, String)>> {
+        use std::io::Write;
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
             let mut lines = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..connections {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 parse_inject_hello(&read_inject_line(&mut reader).unwrap()).unwrap();
                 writeln!(stream, "{INJECT_PROTO_HELLO}").unwrap();
                 while let Ok(line) = read_inject_line(&mut reader) {
-                    lines.push(line.trim().to_owned());
+                    lines.push((std::time::Instant::now(), line.trim().to_owned()));
                     writeln!(stream, "ok").unwrap();
                 }
             }
-            tx.send(lines).unwrap();
-        });
+            lines
+        })
+    }
+
+    fn straight_drag(idx: usize, to: f64, duration_ms: u64, steps: usize) -> InjectDrag {
+        InjectDrag {
+            app_id: "root:7".into(),
+            idx,
+            x_button: 1,
+            path: vec![(0.0, 0.0), (to, 0.0)],
+            duration_ms,
+            steps,
+        }
+    }
+
+    #[test]
+    fn a_window_drag_holds_the_button_for_its_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        let server = fake_compositor(&path, 1);
+        let req = Request::default();
+        let socket = InjectSocket::connect(req, path.to_string_lossy().into_owned()).unwrap();
+        run_drags(req, socket, &[straight_drag(0, 40.0, 200, 4)]).unwrap();
+        let (at, lines): (Vec<_>, Vec<_>) = server.join().unwrap().into_iter().unzip();
+        assert_eq!(
+            lines,
+            [
+                "m root:7 0 0.0 0.0",
+                "b root:7 0 272 1",
+                "m root:7 0 10.0 0.0",
+                "m root:7 0 20.0 0.0",
+                "m root:7 0 30.0 0.0",
+                "m root:7 0 40.0 0.0",
+                "b root:7 0 272 0",
+            ]
+        );
+        // The press is timed when it arrives and the pacing starts once it is
+        // acknowledged, so the hold is never shorter than the duration.
+        assert!(at[6] - at[1] >= Duration::from_millis(200), "{at:?}");
+        assert!(at[3] - at[1] >= Duration::from_millis(100), "{at:?}");
+    }
+
+    #[test]
+    fn parallel_drags_keep_their_own_pace_and_alternate_when_due_together() {
+        let order = |drags: &[InjectDrag]| {
+            drag_schedule(drags)
+                .into_iter()
+                .map(|(due, step, drag)| (due.as_millis(), step, drag))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&[straight_drag(0, 1.0, 100, 2), straight_drag(1, 1.0, 200, 2)]),
+            [(50, 1, 0), (100, 1, 1), (100, 2, 0), (200, 2, 1)]
+        );
+        // Without a duration the cursors still move in turn.
+        assert_eq!(
+            order(&[straight_drag(0, 1.0, 0, 2), straight_drag(1, 1.0, 0, 0)]),
+            [(0, 1, 0), (0, 1, 1), (0, 2, 0)]
+        );
+    }
+
+    #[test]
+    fn abandoned_drag_releases_only_the_pressed_buttons_on_a_clean_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        let server = fake_compositor(&path, 2);
         let action = crate::input::action::Action::new(Duration::from_secs(5));
         let socket =
             InjectSocket::connect(Request::new(&action), path.to_string_lossy().into_owned())
@@ -972,11 +1066,11 @@ mod tests {
             s.press("b pid:7 1 272 1", "b pid:7 1 272 0".to_owned())
         });
         assert!(result.is_err());
+        let lines = server.join().unwrap().into_iter().map(|(_, line)| line);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            lines.collect::<Vec<_>>(),
             ["b pid:3 0 272 1", "b pid:3 0 272 0"]
         );
-        server.join().unwrap();
     }
 
     #[test]

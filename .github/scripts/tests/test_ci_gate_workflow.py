@@ -29,6 +29,18 @@ def test_required_workflow_queue_wiring(filename):
         )
 
 
+@pytest.mark.parametrize(('filename', 'name'), [
+    ('ci-check-docs-links.yml', 'check-code-blocks'),
+    ('ci-check-docs-links.yml', 'check-internal-links'),
+    ('ci-check-docs-links.yml', 'check-external-links'),
+])
+def test_stalled_checkout_fails_before_the_job_deadline(filename, name):
+    job = yaml.safe_load((WORKFLOWS / filename).read_text())['jobs'][name]
+    checkout, = [step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@')]
+    assert 0 < checkout['timeout-minutes'] < job['timeout-minutes']
+    assert not checkout.get('continue-on-error')
+
+
 def test_gate_wiring():
     assert set(GATE[True]) == {'pull_request', 'merge_group'}
     assert GATE[True]['pull_request']['types'] == [
@@ -568,8 +580,8 @@ PARENT_SHA = 'a' * 40
 DRIVER_BOUND_REF = 'automation/cua-sandbox-driver-bound'
 POST_PUBLISH_INSTALLER_REF = 'post-publish-installer-50370010127-1'
 SPACES_BUNDLE_CUA_REF = 'chore/cua-spaces-bundle-cua-0.35.6'
-BENCH_IMAGE_CATALOG_REF = 'chore/bench-osworld-catalog-20261224-1234567'
-BENCH_IMAGE_CATALOG_WEB_REF = 'chore/bench-web-catalog-20261224-abcdef0'
+BENCH_IMAGE_CATALOG_REF = 'images/bench-osworld-catalog'
+BENCH_IMAGE_CATALOG_WEB_REF = 'images/bench-web-catalog'
 
 
 def driver_bound_files():
@@ -946,8 +958,9 @@ def test_automated_bench_image_catalog_branch_uses_quick_run_sign_off(bench):
 
 def test_tampered_or_errored_bench_image_catalog_pull_request_needs_local_ci(tmp_path):
     files = bench_image_catalog_files('osworld')
-    needs_local_ci(pr=bench_image_catalog_pr(head_ref='chore/bench-android-catalog-20261224-1234567'), files=files)
-    needs_local_ci(pr=bench_image_catalog_pr(head_ref='chore/bench-osworld-catalog-20261224-123456'), files=files)
+    needs_local_ci(pr=bench_image_catalog_pr(head_ref='images/bench-android-catalog'), files=files)
+    needs_local_ci(pr=bench_image_catalog_pr(head_ref='images/bench-osworld-catalog-20261224-1234567'), files=files)
+    needs_local_ci(pr=bench_image_catalog_pr(head_ref='chore/bench-osworld-catalog-20261224-1234567'), files=files)
     needs_local_ci(pr=bench_image_catalog_pr(login='someone', user_type='User'), files=files)
     needs_local_ci(pr=bench_image_catalog_pr(draft=True), files=files)
     # Cross-bench lockfile mutation must be refused.

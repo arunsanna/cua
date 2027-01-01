@@ -6,7 +6,7 @@
 //! lists the registry itself, and `--pid` serves `computer` alone. Only
 //! ignored desktop tests list windows or send input.
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::{CliDriver, RawDriver};
 use serde_json::{json, Value};
 
 const MODERN: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -359,85 +359,75 @@ fn packed_inventory_is_identical_across_session_preferences() {
 }
 
 #[test]
-fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_scripts() {
-    let Some(mut client) = Client::start(&["--direct", "--foreground"]) else {
+fn pid_serves_only_the_live_computer_tool() {
+    let pid = std::process::id().to_string();
+    let Some(mut live) = Client::start(&["--pid", &pid]) else {
         return;
     };
-    let tools = client.tools();
-    assert_eq!(
-        tools[0]["inputSchema"]["properties"]["focus"]["type"],
-        "boolean"
-    );
-    for args in [json!({"pid":7,"app":"Chrome"}), json!({"app":"  "})] {
-        let reply = client.call("browser", args);
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply).1.contains("app"), "{reply}");
-    }
-    // The second invalid step rejects the whole request without contacting
-    // a browser, even when a desktop is present.
-    for bad in [
-        json!({"eval":" "}),
-        json!({"cdp":"invalid"}),
-        json!({"sleep_ms":100}),
-        json!({"tab":null}),
-        json!({"eval":"1","params":{}}),
+    assert_eq!(names(&live.tools()), ["computer"]);
+    for tool in [
+        "browser",
+        "browser_cdp",
+        "browser_prepare",
+        "get_browser_state",
+        "page",
     ] {
-        let reply = client.call("browser", json!({"pid":7,"steps":[{"eval":"1"},bad]}));
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply).1.contains("step 2"), "{reply}");
+        assert_eq!(
+            refusal(&live.call(tool, json!({}))),
+            (-32602, "unknown tool")
+        );
     }
     assert_eq!(
-        refusal(&client.call("browser", json!({"script":"return 1"}))).0,
-        -32602
+        refusal(&live.call("apps", json!({}))),
+        (-32602, "unknown tool")
     );
     assert_eq!(
-        refusal(&client.call("computer", json!({"script":"return 1"}))).0,
-        -32602
+        refusal(&live.call("get_config", json!({}))),
+        (-32602, "unknown tool")
     );
 }
 
+/// A host talks to a daemon through the relay, or to the runtime directly.
+/// Neither may end the session, and with it every tool, over a long text.
 #[test]
-fn pid_serves_only_the_live_computer_tool() {
-    let pid = std::process::id().to_string();
-    for args in [&["--pid", &pid][..], &["--live", "--pid", &pid][..]] {
-        let Some(mut live) = Client::start(args) else {
+fn a_long_request_is_answered_and_keeps_the_session() {
+    let daemon = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
+    let socket = daemon.daemon_socket().expect("test daemon");
+    for args in [&["--direct"][..], &["--socket", socket]] {
+        let Some(mut packed) = Client::start(args) else {
             return;
         };
-        assert_eq!(names(&live.tools()), ["computer"], "{args:?}");
-        for tool in [
-            "browser",
-            "browser_cdp",
-            "browser_prepare",
-            "get_browser_state",
-            "page",
-        ] {
-            assert_eq!(
-                refusal(&live.call(tool, json!({}))),
-                (-32602, "unknown tool")
-            );
-        }
-        assert_eq!(
-            refusal(&live.call("apps", json!({}))),
-            (-32602, "unknown tool")
-        );
-        assert_eq!(
-            refusal(&live.call("get_config", json!({}))),
-            (-32602, "unknown tool")
-        );
+        let insert = |length| json!({"view":1,"actions":[{"insert":"x".repeat(length)}]});
+        let reply = packed.call("computer", insert(70_000));
+        let answer = reply["result"]["content"].to_string();
+        assert!(answer.contains("No app selected"), "{args:?}: {reply}");
+
+        packed
+            .driver
+            .send(&json!({"jsonrpc":"2.0","id":"long","method":"tools/call",
+                "params":{"name":"computer","arguments":insert(1 << 20)}}));
+        let reply = packed.driver.recv();
+        assert_eq!(reply["id"], Value::Null, "{args:?}: {reply}");
+        assert_eq!(reply["error"]["code"], -32600, "{args:?}: {reply}");
+        assert_eq!(packed.request("ping", json!({}))["result"], json!({}));
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect() {
+fn mcp_with_explicit_socket_serves_packed_surface_by_default_and_legacy_when_opted_out() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let socket = tmp.path().join("packed-daemon.sock");
+    let tmp = tempfile::Builder::new()
+        .prefix("cua-sock-packed-")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let socket = tmp.path().join("daemon.sock");
     let home = tmp.path().join("home");
+    let driver_home = tmp.path().join("driver-home");
     std::fs::create_dir_all(&home).unwrap();
     let driver = env!("CARGO_BIN_EXE_cua-driver");
 
@@ -450,7 +440,7 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
             "--no-overlay",
         ])
         .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
+        .env("CUA_DRIVER_RS_HOME", &driver_home)
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
         .stdin(Stdio::null())
@@ -460,87 +450,94 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
         .expect("spawn serve");
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    let stream = loop {
-        match UnixStream::connect(&socket) {
-            Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => {
-                let _ = daemon.kill();
-                panic!("daemon socket never came up: {e}");
-            }
+    loop {
+        if UnixStream::connect(&socket).is_ok() {
+            break;
         }
+        assert!(Instant::now() < deadline, "daemon socket never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let list_tools = |extra_args: &[&str]| -> Vec<String> {
+        let mut child = Command::new(driver)
+            .args(["mcp", "--socket", socket.to_str().unwrap()])
+            .args(extra_args)
+            .env("HOME", &home)
+            .env("CUA_DRIVER_RS_HOME", &driver_home)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp --socket");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send_recv = |req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "EOF waiting for MCP reply");
+            serde_json::from_str(&line).expect("mcp json")
+        };
+        let init = send_recv(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "socket-packed-test", "version": "0"}
+            }
+        }));
+        assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
+        if extra_args.is_empty() {
+            let instructions = init["result"]["instructions"].as_str().unwrap();
+            assert!(
+                instructions.contains("grant_required")
+                    && instructions.contains("--grant existing-profile"),
+                "{instructions}"
+            );
+        }
+        let listed = send_recv(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }));
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait mcp");
+        assert!(
+            output.status.success(),
+            "mcp {extra_args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        listed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
     };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
 
-    // Upgrade the peer-authenticated daemon socket to `packed_mcp_stream`
-    // (the exact path used by default `cua-driver mcp` -> CuaDriver.app on macOS).
-    writeln!(writer, r#"{{"method":"packed_mcp_stream","args":{{}}}}"#).unwrap();
-    writer.flush().unwrap();
-    let mut ack_line = String::new();
-    reader.read_line(&mut ack_line).unwrap();
-    let ack: Value = serde_json::from_str(&ack_line).expect("ack json");
-    assert_eq!(ack["ok"], true, "{ack}");
-    assert_eq!(ack["result"]["packed_mcp_stream"], 1, "{ack}");
-
-    // Speak MCP initialize + tools/list + computer refusal over the upgraded stream.
-    let mut send_recv = |req: Value| -> Value {
-        writeln!(writer, "{req}").unwrap();
-        writer.flush().unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).expect("mcp json")
-    };
-    let init = send_recv(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "daemon-packed-test", "version": "0"}}
-    }));
-    assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
-    let instructions = init["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("apps") && instructions.contains("computer"));
+    assert_eq!(list_tools(&[]), ["apps", "computer", "browser"]);
+    let legacy = list_tools(&["--legacy-mcp"]);
     assert!(
-        instructions.contains("grant_required")
-            && instructions.contains("--grant existing-profile")
+        legacy.iter().any(|name| name == "list_windows"),
+        "{legacy:?}"
     );
-    let listed =
-        send_recv(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
-    let tool_names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert_eq!(tool_names, ["apps", "computer", "browser"]);
+    assert!(!legacy.iter().any(|name| name == "computer"), "{legacy:?}");
 
-    let unselected = send_recv(json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": "computer", "arguments": {}}
-    }));
-    assert!(
-        text(&unselected).contains("No app is selected") || unselected["result"]["isError"] == true,
-        "{unselected}"
-    );
-
-    // Disconnecting the client stream must NOT shut down the shared daemon.
-    drop(writer);
-    drop(reader);
-    std::thread::sleep(Duration::from_millis(200));
     assert!(
         daemon.try_wait().unwrap().is_none(),
-        "daemon exited when packed_mcp_stream client disconnected"
+        "explicit --socket clients must not stop the daemon"
     );
 
     let stop = Command::new(driver)
         .args(["stop", "--socket", socket.to_str().unwrap()])
         .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
+        .env("CUA_DRIVER_RS_HOME", &driver_home)
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .output()
         .expect("stop daemon");

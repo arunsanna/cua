@@ -28,7 +28,9 @@ pub mod host;
 pub mod journal;
 pub mod lifetime;
 pub mod modal;
+mod spool;
 pub mod state;
+mod statefile;
 pub mod tls;
 
 #[cfg(test)]
@@ -211,42 +213,8 @@ impl Gateway {
         )?;
         let api_key = keys.keys[0].key.clone();
         let keys = Arc::new(RwLock::new(keys));
-        let store = Store::open(Some(dir.join("state.json")))?;
-        let backend: Arc<dyn Backend> =
-            backend.unwrap_or_else(|| Arc::new(CuaBackend::new(opts.defaults.clone())));
-        // Journal every Space this gateway makes (see journal.rs): a kill
-        // or a daemon outage can no longer leave one nothing owns.
-        let journal = journal::Journal::open(Some(dir.join("owned.jsonl")))?;
-        let modal_cell: Arc<std::sync::OnceLock<Arc<modal::Modal>>> = Arc::default();
-        let recorded: Option<journal::Recorded> = match opts.provider {
-            Provider::E2b | Provider::Daytona => {
-                let s = store.clone();
-                Some(Arc::new(move || {
-                    let s = s.clone();
-                    Box::pin(async move { s.all().await.into_iter().map(|r| r.cua_name).collect() })
-                }))
-            }
-            // Modal keeps its sandboxes in its own object database; until the
-            // gateway is up everything owned is claimed.
-            Provider::Modal => {
-                let cell = modal_cell.clone();
-                let j = journal.clone();
-                Some(Arc::new(move || {
-                    let cell = cell.clone();
-                    let j = j.clone();
-                    Box::pin(async move {
-                        let owned = j.owned_names();
-                        match cell.get() {
-                            Some(m) => m.claimed_spaces(&owned).await,
-                            None => owned.into_iter().collect(),
-                        }
-                    })
-                }))
-            }
-        };
-        let journaled = journal::Journaled::new(backend, journal, recorded);
-        let backend: Arc<dyn Backend> = journaled.clone();
-
+        // Before the state is opened: a start that finds its port taken must
+        // not take the files from the gateway that runs there.
         let api_listener = TcpListener::bind(opts.listen).await?;
         let api_addr = api_listener.local_addr()?;
         let lan = !opts.listen.ip().is_loopback();
@@ -274,6 +242,42 @@ impl Gateway {
             .iter()
             .map(|l| l.local_addr())
             .collect::<Result<Vec<_>, _>>()?;
+        let store = Store::open(Some(dir.join("state.json")))?;
+        let backend: Arc<dyn Backend> =
+            backend.unwrap_or_else(|| Arc::new(CuaBackend::new(opts.defaults.clone())));
+        // Journal every Space this gateway makes (see journal.rs): a kill
+        // or a daemon outage can no longer leave one nothing owns.
+        let journal = journal::Journal::open(Some(dir.join("owned.jsonl")))?;
+        let modal_cell: Arc<std::sync::OnceLock<Arc<modal::Modal>>> = Arc::default();
+        let recorded: Option<journal::Recorded> = match opts.provider {
+            Provider::E2b | Provider::Daytona => {
+                let s = store.clone();
+                Some(Arc::new(move || {
+                    let s = s.clone();
+                    Box::pin(async move { s.claimed_spaces().await })
+                }))
+            }
+            // Modal keeps its sandboxes in its own object database; until the
+            // gateway is up everything owned is claimed.
+            Provider::Modal => {
+                let cell = modal_cell.clone();
+                let j = journal.clone();
+                Some(Arc::new(move || {
+                    let cell = cell.clone();
+                    let j = j.clone();
+                    Box::pin(async move {
+                        let owned = j.owned_names();
+                        match cell.get() {
+                            Some(m) => m.claimed_spaces(&owned).await,
+                            None => owned.into_iter().collect(),
+                        }
+                    })
+                }))
+            }
+        };
+        let journaled = journal::Journaled::new(backend, journal, recorded);
+        let backend: Arc<dyn Backend> = journaled.clone();
+
         let domain = opts.client_domain(host_port);
         let tls_files = tls::TlsFiles::new(dir.join("tls"));
         let tls_config = tls::ensure(&tls_files, &opts.domain)?;
@@ -293,7 +297,7 @@ impl Gateway {
                     store.clone(),
                     keys.clone(),
                     Some(dir.clone()),
-                );
+                )?;
                 let resolver: Arc<dyn host::PortResolver> = Arc::new(e2b::Ports(e.clone()));
                 (e2b::router(e), resolver)
             }
@@ -313,7 +317,8 @@ impl Gateway {
                     store.clone(),
                     keys.clone(),
                     templates,
-                );
+                )?;
+                d.settle_interrupted().await;
                 let resolver: Arc<dyn host::PortResolver> = Arc::new(daytona::Ports(d.clone()));
                 (daytona::router(d), resolver)
             }
@@ -409,6 +414,10 @@ impl Gateway {
     pub async fn warm(&self) -> Result<(), String> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(900))
+            // This gateway's own loopback address and API key: no proxy from
+            // the environment gets either.
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         let api = format!("http://{}", self.api_addr);
@@ -508,6 +517,21 @@ pub fn client_env(
             ("MODAL_TOKEN_SECRET".into(), api_key.to_string()),
             ("SSL_CERT_FILE".into(), bundle),
         ],
+    }
+}
+
+/// Runs `f` to its end even when the caller goes away: a client that hangs
+/// up in the middle of a multi-step change must not leave it half made.
+pub(crate) async fn detached<T: Send + 'static>(
+    f: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    match tokio::spawn(f).await {
+        Ok(v) => v,
+        Err(e) => match e.try_into_panic() {
+            Ok(p) => std::panic::resume_unwind(p),
+            // The runtime is shutting down.
+            Err(_) => std::future::pending().await,
+        },
     }
 }
 

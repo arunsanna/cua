@@ -263,15 +263,15 @@ def test_rust_cache_families_have_matching_cargo_env_and_main_writers():
     windows = {key[2]: jobs for key, jobs in readers.items() if key[:2] == ("Windows", "X64")}
     assert "libs-cua-driver-rust" not in windows  # retire the mixed archive
     assert "ci-cua-driver-contract-clients.yml/runtime-parity" in windows["windows-unit"]
-    assert "ci-driver-mcp-candidate.yml/candidate" in windows["cua-driver-e2e-shared"]
     assert windows["cua-driver-e2e-browser"] == {
         "e2e-rust-standalone-browser-build.yml/build",
-        "e2e-rust-windows.yml/desktop-build",
+        "e2e-rust-windows.yml/desktop-driver",
         "e2e-rust-windows.yml/installer",
     }
     browser = workflows["e2e-rust-standalone-browser-build.yml"]["jobs"]["build"]
     seed = next(s["with"] for s in browser["steps"] if s.get("uses") == CACHE)
     assert "!inputs.driver_from_cd" in seed["save-if"]
+    assert "!inputs.driver_from_gate" in seed["save-if"]
     assert "steps.source.outputs.commit == github.sha" in seed["save-if"]
 
 
@@ -325,6 +325,18 @@ def test_sdk_nightly_seeds_replace_unused_build_artifacts_within_budget():
     assert reader["shared-key"] == "cua-e2e-images" and reader["save-if"] == "false"
 
 
+def test_only_the_windows_shard_linking_all_targets_seeds_the_unit_cache():
+    shard = yaml.safe_load((GITHUB / "workflows/ci-rust-windows.yml").read_text())["jobs"]["shard"]
+    steps = shard["steps"]
+    compile_all, = [s for s in steps if "--all-targets --no-run" in s.get("run", "")]
+    writer, = [s["with"] for s in steps if s.get("uses") == CACHE]
+    assert compile_all["if"] in {f"matrix.shard == {n}" for n in shard["strategy"]["matrix"]["shard"]}
+    assert writer["save-if"] == "${{ github.ref == 'refs/heads/main' && " + compile_all["if"] + " }}"
+    binary, = [s for s in steps if "cargo test -p cua-driver --bin cua-driver " in s.get("run", "")]
+    assert "--bin cua-driver --locked |" in binary["run"]
+    assert "pipe_shutdown_tests::shutdown_drains_open_control_connections" in binary["run"]
+
+
 def test_driver_cache_profiles_and_producers():
     def job(workflow, name):
         return yaml.safe_load((GITHUB / f"workflows/{workflow}.yml").read_text())["jobs"][name]
@@ -350,9 +362,14 @@ def test_driver_cache_profiles_and_producers():
                             if step.get("uses", "").startswith("dtolnay/rust-toolchain@")))
     assert len(toolchains) == 1
 
+    unit = cache(job("ci-rust-linux", "unit"))
+    quick = cache(job("ci-cua-driver-quick", "focused"))
+    assert quick["shared-key"] == unit["shared-key"]
+    assert quick["dev-debug"] == unit["dev-debug"]
+    assert quick["save-if"] == "false"
+
     for workflow, name, family in [
         ("ci-rust-linux", "unit", "linux-unit"),
-        ("ci-rust-linux", "pacman", "linux-pacman"),
         ("ci-rust-windows", "shard", "windows-unit"),
         ("ci-rust-windows", "clippy", "windows-clippy"),
         ("ci-swift-linker", "link", "macos-swift-linker"),

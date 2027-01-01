@@ -111,21 +111,20 @@ impl PlatformMainHooks for Platform {
                 eprintln!("cua-driver: could not reopen after the permission guide: {error}");
             }
         }
-        crate::cli::run_permissions_host_request_if_requested()
+        crate::cli::permissions::run_permissions_host_request_if_requested()
     }
 
     fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate {
         platform_macos::apple_events::refuse_ungranted_automation(no_automation_prompts);
         let opts = platform_macos::permissions::GateOpts::from_env_and_flag(no_permissions_gate);
-        if let Some((progress, context)) =
+        // Before other startup work, so a user who quits here still counts.
+        if let Some((_started, context)) =
             platform_macos::permissions::gate::prepare_telemetry_context(opts.opt_out)
         {
-            if progress == platform_macos::permissions::GateProgress::Started {
-                crate::telemetry::capture_permissions_gate_started(
-                    context.missing_accessibility,
-                    context.missing_screen_recording,
-                );
-            }
+            crate::telemetry::capture_gate_started(
+                context.missing_accessibility,
+                context.missing_screen_recording,
+            );
         }
         ServeGate { opts }
     }
@@ -194,24 +193,20 @@ impl ServeGate {
         use platform_macos::permissions::{gate, GateProgress};
 
         let slow_opts = self.opts.after_timeout();
-        let gate_result = platform_macos::permissions::run_if_needed_with_observer(
-            self.opts,
-            |progress, context| match progress {
+        let gate_result = gate::run_if_needed_with_observer(self.opts, |progress, context| {
+            let accessibility = context.missing_accessibility;
+            let screen_recording = context.missing_screen_recording;
+            match progress {
                 GateProgress::Started => {
-                    telemetry::capture_permissions_gate_started(
-                        context.missing_accessibility,
-                        context.missing_screen_recording,
-                    );
+                    telemetry::capture_gate_started(accessibility, screen_recording)
                 }
-                GateProgress::Dismissed => {
-                    telemetry::capture_permissions_gate_dismissed(
-                        context.missing_accessibility,
-                        context.missing_screen_recording,
-                        context.elapsed,
-                    );
-                }
-            },
-        );
+                GateProgress::Dismissed => telemetry::capture_gate_dismissed(
+                    accessibility,
+                    screen_recording,
+                    context.elapsed,
+                ),
+            }
+        });
         let gate_passed = gate_result.is_ok();
         crate::serve::settle_permission_gate(driver, gate_passed, move || {
             let result = gate::wait_for_grants(&slow_opts);
@@ -223,18 +218,15 @@ impl ServeGate {
         if gate_passed {
             platform_macos::capture::start_capture_warmup();
         }
-        let gate_context = gate::telemetry_context();
-        if gate_context.engaged {
-            telemetry::capture_permissions_gate_completed(
-                gate_context.missing_accessibility,
-                gate_context.missing_screen_recording,
-                gate_context.panel_shown,
-                gate_context.dismissed,
-                telemetry::permissions_gate_resolution(
-                    gate_result.is_err(),
-                    gate_context.dismissed,
-                ),
-                gate_context.elapsed,
+        let context = gate::telemetry_context();
+        if context.engaged {
+            telemetry::capture_gate_completed(
+                context.missing_accessibility,
+                context.missing_screen_recording,
+                context.panel_shown,
+                context.dismissed,
+                gate_passed,
+                context.elapsed,
             );
         }
         if let Err(e) = gate_result {

@@ -135,22 +135,21 @@ export function snapshotPath(platform: ReferencePlatform, dir = SPEC_DIR): strin
 export const CLI_GROUPS: CliGroup[] = [
   {
     slug: 'serve-and-configure',
-    title: 'Serve, configure and update',
+    title: 'Serve and configure',
     summary:
-      'Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver, telemetry and cursor; update and pick a release channel',
+      'Serve MCP and call tools from the shell; connect agents; run the daemon; grant permissions and diagnose; update and configure the driver',
     commands: [
-      'mcp', 'connect', 'mcp-config', 'list-tools', 'describe', 'call', 'manifest', 'dump-docs',
+      'mcp', 'list-tools', 'describe', 'call', 'connect', 'mcp-config', 'skills', 'manifest', 'dump-docs',
       'serve', 'stop', 'status', 'sessions', 'grant', 'revoke', 'autostart',
       'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test',
-      'config', 'telemetry', 'cursor-theme', 'cursor',
-      'check-update', 'update', 'channel',
+      'config', 'telemetry', 'update', 'check-update', 'channel', 'version',
     ],
   },
   {
-    slug: 'skills-and-recording',
-    title: 'Skills and recording',
-    summary: 'The agent skill pack, signed extensions, perception and trajectory recording',
-    commands: ['skills', 'extension', 'perception', 'recording'],
+    slug: 'perception-and-recording',
+    title: 'Perception and recording',
+    summary: 'Perception and trajectory recording',
+    commands: ['perception', 'recording'],
   },
 ];
 
@@ -165,31 +164,31 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'apps-and-windows',
     title: 'App and window tools',
     summary: 'List, launch, quit, front and arrange apps and windows',
-    tools: ['list_apps', 'list_windows', 'launch_app', 'kill_app', 'bring_to_front', 'set_window_frame', 'invoke_menu', 'debug_window_info'],
+    tools: ['active_context', 'list_apps', 'list_windows', 'launch_app', 'kill_app', 'bring_to_front', 'set_window_frame', 'invoke_menu', 'debug_window_info'],
   },
   {
     slug: 'window-state',
     title: 'Window state tools',
-    summary: 'Screenshots, accessibility trees, verification and visual regions of a window',
-    tools: ['get_window_state', 'verify_state', 'parse_visual_regions'],
+    summary: 'Screenshots, accessibility trees and visual regions of a window',
+    tools: ['get_window_state', 'parse_visual_regions'],
   },
   {
     slug: 'screen',
     title: 'Screen tools',
     summary: 'Desktop screenshots, display geometry, pointer position and agent displays',
-    tools: ['get_desktop_state', 'agent_display'],
+    tools: ['get_desktop_state', 'screen_lock', 'agent_display'],
   },
   {
     slug: 'click',
     title: 'Click tool',
-    summary: 'Click by element or pixel, choose a button and count, or hover',
+    summary: 'Click by element or pixel and choose a button and count',
     tools: ['click'],
   },
   {
     slug: 'pointer',
     title: 'Pointer tools',
-    summary: 'Drag and scroll',
-    tools: ['drag', 'scroll', 'parallel_mouse_drag'],
+    summary: 'Hover, drag and scroll',
+    tools: ['hover', 'drag', 'scroll', 'parallel_mouse_drag'],
   },
   {
     slug: 'keyboard',
@@ -222,8 +221,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'browser',
     title: 'Browser tools',
-    summary: 'Prepare a browser, bind a window and send CDP commands to a tab',
-    tools: ['get_browser_state', 'browser_prepare', 'browser_cdp'],
+    summary: 'Inspect and select native tabs, prepare a browser and send CDP commands',
+    tools: ['browser_window_tabs', 'select_browser_tab', 'get_browser_state', 'browser_prepare', 'browser_cdp'],
   },
   {
     slug: 'sessions',
@@ -246,8 +245,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'maintenance',
     title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions, health, updates, extensions and on-demand guides',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update', 'install_extension', 'get_guide'],
+    summary: 'Configuration, permissions, health and updates',
+    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update'],
   },
 ];
 

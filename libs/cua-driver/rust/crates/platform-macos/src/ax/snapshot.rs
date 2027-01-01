@@ -3,7 +3,7 @@
 
 use super::batch::{NodeAttr, NodeAttributes};
 use super::bindings::{copy_action_names_checked, AXUIElementRef, Ax};
-use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
+use super::tree::{normalized_label, AXNode};
 use cua_driver_core::accessibility::TextColumns;
 use cua_driver_core::observations::{Observations, SnapshotPayload};
 
@@ -23,14 +23,10 @@ impl ObservedIdentity {
         let title = attrs.string(NodeAttr::Title);
         let description = attrs.string(NodeAttr::Description);
         let identifier = attrs.string(NodeAttr::Identifier);
-        let title =
-            super::tree::title_or_title_element(title.as_deref(), description.as_deref(), || {
-                super::tree::title_element_text(
-                    attrs.title_element()?,
-                    AX_MESSAGING_TIMEOUT_SECONDS,
-                )
-            });
-        (!attrs.timed_out()).then(|| Self {
+        let title = super::tree::title_or_title_element(title, description.as_deref(), || {
+            super::batch::title_element_text_within(attrs.title_element()?, None).0
+        });
+        attrs.ipc_stop().is_none().then(|| Self {
             role,
             title: normalized_label(title),
             description: normalized_label(description),
@@ -39,17 +35,14 @@ impl ObservedIdentity {
     }
 }
 
-fn normalized_label(value: Option<String>) -> Option<String> {
-    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
-}
-
 #[derive(Clone, Debug)]
 pub struct RetainedElement(Option<Ax>, Option<ObservedIdentity>);
 
 /// A live read for one admission. Re-read after activation or a structural
 /// notification. Neither the frame nor advertised actions identify a token.
-pub(crate) struct ClickTarget<'a> {
-    pub identity: &'a ObservedIdentity,
+#[derive(Clone)]
+pub(crate) struct ClickTarget {
+    pub identity: ObservedIdentity,
     pub frame: Option<[f64; 4]>,
     pub actions: Vec<String>,
     /// Whether `actions` came from a confirmed action-names read (including an
@@ -75,14 +68,14 @@ impl RetainedElement {
         self.checked_attributes().is_some()
     }
 
-    pub(crate) fn click_target(&self) -> Option<ClickTarget<'_>> {
+    pub(crate) fn click_target(&self) -> Option<ClickTarget> {
         let epoch = cua_driver_core::desktop_state::desktop().snapshot().epoch;
         let attrs = self.checked_attributes()?;
         let raw_actions = unsafe { copy_action_names_checked(**self.0.as_ref()?) };
         let actions_confirmed =
             super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
         Some(ClickTarget {
-            identity: self.1.as_ref()?,
+            identity: self.1.clone()?,
             frame: unsafe { attrs.screen_rect() },
             actions: raw_actions.unwrap_or_default(),
             actions_confirmed,
@@ -90,9 +83,9 @@ impl RetainedElement {
         })
     }
 
-    fn checked_attributes(&self) -> Option<NodeAttributes> {
+    fn checked_attributes(&self) -> Option<NodeAttributes<'_>> {
         let expected = self.1.as_ref()?;
-        let attrs = unsafe { NodeAttributes::for_click(**self.0.as_ref()?) };
+        let attrs = unsafe { NodeAttributes::for_click(self.0.as_ref()?) };
         let live = unsafe { ObservedIdentity::read(&attrs)? };
         (live == *expected).then_some(attrs)
     }

@@ -352,6 +352,19 @@ async fn do_drives_a_sandbox_with_zoom_windows_a11y_and_trajectories() {
     let o = h.run(&d(&["shell", "fail", "3"])).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("❌ exit 3"), "{o:?}");
+    // A command the guest cannot start says why.
+    let o = h.run(&d(&["shell", "nope"])).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("❌ exit 127: executable not found: nope"),
+        "{o:?}"
+    );
+    let o = h.run(&["--embedded", "sb", "exec", "dev", "nope"]).await;
+    assert_eq!(o.code, 127, "{o:?}");
+    assert!(
+        o.stderr.contains("cua: executable not found: nope"),
+        "{o:?}"
+    );
     let o = h.run(&d(&["shell"])).await;
     assert!(o.stderr.contains("No command provided"), "{o:?}");
 
@@ -602,6 +615,62 @@ async fn sandbox_mcp_sends_the_direct_token() {
         .await;
     assert_ne!(o.code, 0, "{o:?}");
     assert!(o.stderr.contains("401"), "{o:?}");
+}
+
+/// `do switch URL --token NEW` replaces every copy of the old token: the one
+/// kept under the address is looked up first and used to win.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_switch_with_a_new_token_replaces_the_old_one() {
+    use cua_sandbox_core::testing::McpTestServer;
+    let server = McpTestServer::start_with_token("new").await.unwrap();
+    let h = Home::new();
+    direct_with(&h, &server.url, "box", "old").await;
+    h.run(&[
+        "--embedded",
+        "do",
+        "switch",
+        "url",
+        &server.url,
+        "--as",
+        "box",
+        "--token",
+        "new",
+    ])
+    .await
+    .ok();
+    // Again without a token: the one remembered for the address applies.
+    h.run(&[
+        "--embedded",
+        "do",
+        "switch",
+        "url",
+        &server.url,
+        "--as",
+        "box",
+    ])
+    .await
+    .ok();
+    h.run(&["--embedded", "sb", "mcp", "box", "env", "tools"])
+        .await
+        .ok();
+    // Moved to another address: the token of the old one is forgotten.
+    h.run(&[
+        "--embedded",
+        "do",
+        "switch",
+        "url",
+        "http://127.0.0.1:9",
+        "--as",
+        "box",
+        "--token",
+        "moved",
+    ])
+    .await
+    .ok();
+    let saved = read_json(&h.cua_home().join("env-tokens.json"));
+    let saved = saved.as_object().unwrap();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert!(saved.values().all(|t| t == "moved"), "{saved:?}");
 }
 
 const SPACE_TOKEN: &str = "registry-only-5073-tok";

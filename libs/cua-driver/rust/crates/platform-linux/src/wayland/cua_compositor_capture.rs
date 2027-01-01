@@ -74,7 +74,7 @@ fn recv_line(stream: &UnixStream) -> Result<(String, Option<OwnedFd>)> {
     Ok((String::from_utf8(line)?, received))
 }
 
-fn recv_with_fd(socket: RawFd, buffer: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
+pub(super) fn recv_with_fd(socket: RawFd, buffer: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
     let mut iov = [IoSliceMut::new(buffer)];
     let mut control = [0u8; 64];
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -308,7 +308,7 @@ mod tests {
         peer.join().unwrap();
         let frame = read_frame(image, fd).unwrap();
         assert_eq!((frame.width, frame.height), (2, 1));
-        assert_eq!(frame.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+        assert_eq!(frame.into_rgba_bytes(), [255, 0, 0, 255, 0, 0, 255, 255]);
     }
 
     #[test]

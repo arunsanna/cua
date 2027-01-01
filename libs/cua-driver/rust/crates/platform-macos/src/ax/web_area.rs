@@ -7,8 +7,8 @@
 //! its address bar while the page stays blank: the window's `AXWebArea` has no
 //! children until the page is reloaded. The walk records what it saw beneath
 //! each web-document root it reached ([`WebAreaWatch`]), and
-//! `get_window_state` turns that into the shared
-//! [`cua_driver_core::window_inspection::empty_web_area_note`] hint.
+//! core turns an empty page into the hint `get_window_state` gives
+//! ([`cua_driver_core::window_inspection::page_is_empty`]).
 //!
 //! An untitled, actionless `AXWebArea` keeps no row of its own in `nodes`, so
 //! the observation is taken during the walk rather than read back from rows.
@@ -61,31 +61,18 @@ impl WebAreaWatch {
     }
 }
 
-/// The empty-web-area hint for a `get_window_state` read, or `None`.
-///
-/// Only a read that walked the tree, without `query`, and that did not already
-/// carry the `web_content_pending` note, can get it.
-pub(crate) fn empty_web_area_note(
-    tree: Option<&TreeWalkResult>,
-    query: Option<&str>,
-    web_content_pending_noted: bool,
-) -> Option<&'static str> {
-    let tree = tree?;
-    window_inspection::empty_web_area_note(
-        &tree.web_areas,
-        query.is_some(),
-        tree.truncated,
-        web_content_pending_noted,
-    )
+/// Whether the page `tree` was read from holds nothing. A `query` read
+/// proves nothing about it.
+pub(crate) fn page_is_empty(tree: &TreeWalkResult, query: Option<&str>) -> bool {
+    window_inspection::page_is_empty(&tree.web_areas, query.is_some(), tree.truncated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ax::tree::{AXNode, DEFAULT_MAX_DEPTH};
-    use cua_driver_core::accessibility::walk::Walk;
+    use cua_driver_core::accessibility::{walk::Walk, TreeText};
     use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
-    use cua_driver_core::window_inspection::EMPTY_WEB_AREA_NOTE;
 
     fn row(role: &str, title: Option<&str>, depth: usize, in_web_content: bool) -> AXNode {
         AXNode {
@@ -146,7 +133,7 @@ mod tests {
             max_depth,
         );
         TreeWalkResult {
-            tree_markdown: String::new(),
+            text: TreeText::default(),
             nodes,
             truncated: false,
             walk: WalkBudget::nodes_only(250).outcome(),
@@ -160,17 +147,14 @@ mod tests {
     #[test]
     fn a_safari_window_with_an_empty_untitled_web_area_gets_the_hint() {
         let tree = safari_walk(0, 1, DEFAULT_MAX_DEPTH);
-        assert_eq!(
-            empty_web_area_note(Some(&tree), None, false),
-            Some(EMPTY_WEB_AREA_NOTE)
-        );
+        assert!(page_is_empty(&tree, None));
     }
 
     #[test]
     fn a_rendered_page_gets_no_hint() {
         let tree = safari_walk(166, 1, DEFAULT_MAX_DEPTH);
         assert_eq!(tree.web_areas[0].rendered_descendants, 166);
-        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+        assert!(!page_is_empty(&tree, None));
     }
 
     #[test]
@@ -179,20 +163,18 @@ mod tests {
         for page_rows in [0, 5] {
             let tree = safari_walk(page_rows, 3, 3);
             assert!(!tree.web_areas[0].children_within_depth);
-            assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+            assert!(!page_is_empty(&tree, None));
         }
     }
 
     #[test]
-    fn query_pending_and_truncated_reads_get_no_hint() {
+    fn query_and_truncated_reads_get_no_hint() {
         let tree = safari_walk(0, 1, DEFAULT_MAX_DEPTH);
-        assert_eq!(empty_web_area_note(Some(&tree), Some("sign"), false), None);
-        assert_eq!(empty_web_area_note(Some(&tree), None, true), None);
+        assert!(!page_is_empty(&tree, Some("sign")));
         let mut cut = safari_walk(0, 1, DEFAULT_MAX_DEPTH);
         cut.walk = WalkOutcome::timed_out(1000, std::time::Duration::from_millis(1000));
         cut.truncated = cut.walk.truncated();
-        assert_eq!(empty_web_area_note(Some(&cut), None, false), None);
-        assert_eq!(empty_web_area_note(None, None, false), None);
+        assert!(!page_is_empty(&cut, None));
     }
 
     #[test]
@@ -200,7 +182,7 @@ mod tests {
         let mut tree = safari_walk(0, 1, DEFAULT_MAX_DEPTH);
         tree.nodes.retain(|node| !node.in_web_content);
         tree.web_areas.clear();
-        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+        assert!(!page_is_empty(&tree, None));
     }
 
     #[test]
@@ -250,7 +232,7 @@ mod tests {
         let mut web_areas = Vec::new();
         fake_element(window, 0, false, &mut tree, &mut web_areas);
         TreeWalkResult {
-            tree_markdown: String::new(),
+            text: TreeText::default(),
             nodes: tree.nodes,
             truncated: false,
             walk: budget.outcome(),
@@ -324,7 +306,7 @@ mod tests {
         ));
         let tree = fake_walk(&window, DEFAULT_MAX_DEPTH);
         assert_eq!(tree.web_areas, vec![observed(2)]);
-        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+        assert!(!page_is_empty(&tree, None));
     }
 
     #[test]
@@ -335,7 +317,7 @@ mod tests {
             DEFAULT_MAX_DEPTH,
         );
         assert_eq!(tree.web_areas, vec![observed(1)]);
-        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+        assert!(!page_is_empty(&tree, None));
     }
 
     #[test]
@@ -350,25 +332,15 @@ mod tests {
         );
         let tree = fake_walk(&safari(page), DEFAULT_MAX_DEPTH);
         assert_eq!(tree.web_areas, vec![observed(1)]);
-        assert_eq!(empty_web_area_note(Some(&tree), None, false), None);
+        assert!(!page_is_empty(&tree, None));
     }
 
     #[test]
     fn an_empty_web_area_with_no_row_of_its_own_gets_the_hint() {
-        use cua_driver_contract::{ToolOutput, WindowStateOutput};
-        use cua_driver_core::window_inspection::EMPTY_WEB_AREA_FIELD;
-
         let tree = fake_walk(&safari(el("AXWebArea", false, vec![])), DEFAULT_MAX_DEPTH);
         let roles: Vec<&str> = tree.nodes.iter().map(|n| n.role.as_str()).collect();
         assert_eq!(roles, ["AXWindow", "AXToolbar", "AXTextField"]);
         assert_eq!(tree.web_areas, vec![observed(0)]);
-        let note = empty_web_area_note(Some(&tree), None, false).unwrap();
-
-        // The field get_window_state adds stays a valid window-state payload.
-        let mut structured = serde_json::json!({"pid": 42, "window_id": 7});
-        structured[EMPTY_WEB_AREA_FIELD] = serde_json::json!(note);
-        let output: WindowStateOutput = serde_json::from_value(structured).unwrap();
-        assert_eq!(output.validate(), Ok(()));
-        assert_eq!((output.pid, output.window_id), (42, 7));
+        assert!(page_is_empty(&tree, None));
     }
 }

@@ -32,16 +32,15 @@ runs:
     - name: Free disk space
       uses: ./.github/actions/free-disk-space
     - name: Install protoc
-      uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-      with:
-        version: "29.x"
-        repo-token: ${{ github.token }}
+      uses: ./.github/actions/setup-protoc
     # Three release builds outgrow the root disk's 13 GB free.
     - uses: ./.github/actions/linux-rust-prep
       with:
         install-deps: "false"
         free-more: "true"
-    - uses: dtolnay/rust-toolchain@1.97.1
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: 1.97.1
     # The doctor matrix seeds one entry per component. Preflight and the
     # nightly doctor build several on one runner: unpack those entries into
     # one content-addressed directory, but never save the combined contents.

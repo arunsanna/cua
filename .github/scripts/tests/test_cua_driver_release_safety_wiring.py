@@ -34,7 +34,6 @@ TAG_PUSH = (
     "((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) "
     "|| (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))"
 )
-STAGING_READY = "needs.staging-gate.outputs.ready == 'true'"
 DO_NOTARIZE = "${{ " + TAG_PUSH + " || inputs.notarize == true }}"
 CAN_PUBLISH = "${{ " + TAG_PUSH + " }}"
 E2E_GATES = {"e2e-linux", "e2e-windows", "e2e-macos", "e2e-standalone-browsers"}
@@ -148,7 +147,6 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
     assert not upload["name"].startswith("cua-driver-rs-")
     binaries = {
         "cua-driver",
-        "cua-cursor-theme",
         "cua-launch-helper",
         "libcua_driver_sdk.dylib",
         "cua_driver_node_runtime.node",
@@ -169,7 +167,7 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
         name = upload["name"].replace("${{ matrix.arch }}", arch)
         assert downloads[name] == root.replace("${{ matrix.target }}", target)
     assert (
-        'chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86" "$HELPER_ARM64" "$HELPER_X86"'
+        'chmod +x "$ARM64" "$X86" "$HELPER_ARM64" "$HELPER_X86"'
         in lipo["run"].split("lipo -create")[0]
     )
     for binary in binaries:
@@ -188,7 +186,7 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
 def test_every_publishing_path_is_a_notarized_path(cd: dict) -> None:
     """The release job's trigger must imply CAN_PUBLISH, which implies DO_NOTARIZE via the guard."""
     release = cd["jobs"]["release"]
-    assert release["if"] == require_all_success(release, TAG_PUSH, STAGING_READY)
+    assert release["if"] == require_all_success(release, TAG_PUSH)
     dispatch = cd[True]["workflow_dispatch"]["inputs"]
     assert "publish" not in dispatch
     assert "inputs.publish" not in CD.read_text(encoding="utf-8")
@@ -219,9 +217,19 @@ def test_signature_jobs_verify_exact_candidate_archives(cd: dict) -> None:
     assert "if" not in windows
 
 
-def test_release_job_needs_signature_verification(cd: dict) -> None:
+def test_release_depends_directly_on_driver_builds_and_verification(cd: dict) -> None:
     release = cd["jobs"]["release"]
-    assert {"verify-release-artifacts", "staging-gate"} | SIGNATURE_GATES <= needs(release)
+    assert needs(release) == SIGNATURE_GATES | {
+        "build-linux",
+        "build-windows",
+        "build-macos-universal",
+        "verify-release-artifacts",
+        "verify-windows-node-runtime",
+        "verify-mcp-client-discovery",
+        "build-hyprland-plugin-source",
+    }
+    for prerequisite in needs(release):
+        assert not cd["jobs"][prerequisite].get("continue-on-error"), prerequisite
     assert E2E_GATES <= needs(cd["jobs"]["verify-release-artifacts"])
     assert E2E_GATES <= ancestors(cd, "release")
     for gate in E2E_GATES:
@@ -230,6 +238,38 @@ def test_release_job_needs_signature_verification(cd: dict) -> None:
     publish = step(release, "Publish the verified Release Please draft")
     assert release["steps"].index(step(release, "Refuse to publish unverified or unnotarized artifacts")) < release["steps"].index(publish)
     assert release["outputs"]["version"] == "${{ steps.version.outputs.version }}"
+
+
+def test_release_checks_the_downloaded_bytes_against_the_verified_archives(cd: dict) -> None:
+    verify = cd["jobs"]["verify-release-artifacts"]
+    assert verify["outputs"]["digest"] == "${{ steps.verify.outputs.digest }}"
+    archive = step(verify, "Verify installer-facing archive contract")
+    assert archive["id"] == "verify"
+    digest = "${{ hashFiles('artifacts/**') }}"
+    assert archive["env"]["CANDIDATE_DIGEST"] == digest
+
+    release = cd["jobs"]["release"]
+    check = step(release, "Require the same candidate bytes that passed archive verification")
+    assert check["env"] == {
+        "VERIFIED": "${{ needs.verify-release-artifacts.outputs.digest }}",
+        "DOWNLOADED": digest,
+    }
+    assert "if" not in check and not check.get("continue-on-error")
+    steps = release["steps"]
+    assert steps.index(step(release, "Download candidate release artifacts")) < steps.index(check)
+    assert steps.index(check) < steps.index(step(release, "Stage release files"))
+    for verified, downloaded, success in [
+        ("", "", False),
+        ("a" * 40, "a" * 40, False),
+        ("a" * 64, "b" * 64, False),
+        ("b" * 64, "b" * 64, True),
+    ]:
+        result = subprocess.run(
+            ["bash", "-euc", check["run"]],
+            env={"VERIFIED": verified, "DOWNLOADED": downloaded},
+            capture_output=True,
+        )
+        assert (result.returncode == 0) == success, (verified, downloaded)
 
 
 def test_required_archive_job_checks_both_paths_before_downloading(cd: dict) -> None:
@@ -312,7 +352,8 @@ def test_browser_shards_wait_for_both_shipping_drivers_and_matching_tests(cd: di
         if platform == "windows":
             assert job["steps"].index(step(job, "Verify Authenticode signatures")) < job["steps"].index(share)
         else:
-            assert "--features cua-driver/portal-input" in step(job, "Build (release)")["run"]
+            features = "--features cua-driver/portal-input,cua-driver/portal-capture "
+            assert features in step(job, "Build (release)")["run"]
 
 
 def test_installer_bake_needs_post_publication_verification(cd: dict) -> None:
@@ -360,7 +401,7 @@ def test_no_gate_is_bypassed_when_desktop_jobs_are_intentionally_skipped(cd: dic
         job = jobs[name]
         assert "verify-release-artifacts" in ancestors(cd, name)
         assert not job.get("continue-on-error")
-        conditions = [TAG_PUSH, STAGING_READY] if name == "release" else []
+        conditions = [TAG_PUSH] if name == "release" else []
         assert job["if"] == require_all_success(job, *conditions), name
 
 

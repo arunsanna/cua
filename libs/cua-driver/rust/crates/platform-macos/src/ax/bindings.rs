@@ -15,10 +15,13 @@
 
 use core_foundation::{
     array::{CFArray, CFArrayRef},
-    base::{CFEqual, CFHash, CFIndex, CFRelease, CFRetain, CFType, CFTypeID, CFTypeRef, TCFType},
+    base::{
+        CFEqual, CFHash, CFIndex, CFRange, CFRelease, CFRetain, CFType, CFTypeID, CFTypeRef,
+        TCFType,
+    },
     boolean::CFBoolean,
     number::CFNumber,
-    string::{CFString as CFStr, CFStringRef},
+    string::{CFString as CFStr, CFStringGetCharacters, CFStringRef},
 };
 use std::os::raw::{c_int, c_void};
 
@@ -70,6 +73,13 @@ impl Ax {
         let app = Self::app(pid)?;
         app.set_timeout(seconds);
         Some(app)
+    }
+
+    /// The process that owns this element.
+    pub fn pid(&self) -> Option<i32> {
+        let mut pid = 0;
+        let error = unsafe { AXUIElementGetPid(self.0, &mut pid) };
+        (error == kAXErrorSuccess && pid > 0).then_some(pid)
     }
 
     /// The deepest element this application reports at a screen point.
@@ -165,6 +175,7 @@ pub const kAXValueCFRangeType: AXValueType = 4;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -230,7 +241,6 @@ pub fn element_at_screen_position(pid: i32, x: f64, y: f64) -> Option<Ax> {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXValueCreate(the_type: AXValueType, value_ptr: *const c_void) -> AXValueRef;
-    pub fn AXValueGetType(value: AXValueRef) -> AXValueType;
     pub fn AXValueGetTypeID() -> CFTypeID;
     pub fn AXValueGetValue(
         value: AXValueRef,
@@ -268,7 +278,7 @@ struct CFRangeValue {
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) -> bool {
-    is_attribute_settable_checked(element, attr_name).unwrap_or(false)
+    is_attribute_settable_checked(element, &CFStr::new(attr_name)).unwrap_or(false)
 }
 
 /// [`is_attribute_settable`], preserving the `AXError` on failure so callers
@@ -277,11 +287,10 @@ pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) ->
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn is_attribute_settable_checked(
+pub(super) unsafe fn is_attribute_settable_checked(
     element: AXUIElementRef,
-    attr_name: &str,
+    attr: &CFStr,
 ) -> Result<bool, AXError> {
-    let attr = CFStr::new(attr_name);
     let mut settable = 0_u8;
     let err = AXUIElementIsAttributeSettable(element, attr.as_concrete_TypeRef(), &mut settable);
     if err == kAXErrorSuccess {
@@ -296,7 +305,14 @@ pub(crate) unsafe fn read_attr(
     element: AXUIElementRef,
     attr_name: &str,
 ) -> Result<Option<CFType>, AXError> {
-    let attr = CFStr::new(attr_name);
+    read_named_attr(element, &CFStr::new(attr_name))
+}
+
+/// Reuse the name from the batch on single-attribute fallback.
+pub(super) unsafe fn read_named_attr(
+    element: AXUIElementRef,
+    attr: &CFStr,
+) -> Result<Option<CFType>, AXError> {
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     let value = (!value.is_null()).then(|| CFType::wrap_under_create_rule(value));
@@ -338,10 +354,34 @@ pub unsafe fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Opti
     string_of(&copy_attr(element, attr_name).ok()?)
 }
 
+/// A CFString's text, with U+FFFD for each unpaired surrogate. An app can cut an
+/// emoji in half, and `to_string` panics on the half that is left.
+pub(crate) fn lossy_string(string: &CFStr) -> String {
+    // Most roles, action names and labels fit in a small scratch buffer.
+    // Use the exact UTF-16 length even for strings with interior NULs.
+    let length = string.char_len() as usize;
+    let mut short = [0u16; 64];
+    let mut long;
+    let utf16 = if length <= short.len() {
+        &mut short[..length]
+    } else {
+        long = vec![0u16; length];
+        &mut long[..]
+    };
+    unsafe {
+        CFStringGetCharacters(
+            string.as_concrete_TypeRef(),
+            CFRange::init(0, length as CFIndex),
+            utf16.as_mut_ptr(),
+        );
+    }
+    String::from_utf16_lossy(utf16)
+}
+
 /// A CFString, empty included; anything else (a number, kCFNull, the AXError
 /// of a batched reply) is `None`, as with the conversions below.
 pub(crate) fn string_of(value: &CFType) -> Option<String> {
-    Some(value.downcast::<CFStr>()?.to_string())
+    Some(lossy_string(&value.downcast::<CFStr>()?))
 }
 
 /// A CFBoolean, or a CFNumber read as non-zero.
@@ -437,7 +477,7 @@ pub struct StringishAttrValue {
 
 pub(super) fn stringish_of(value: &CFType) -> Option<StringishAttrValue> {
     if let Some(string) = value.downcast::<CFStr>() {
-        let string = string.to_string();
+        let string = lossy_string(&string);
         return Some(StringishAttrValue {
             string_value: Some(string.clone()),
             state_value: string,
@@ -462,7 +502,7 @@ pub(super) fn stringish_of(value: &CFType) -> Option<StringishAttrValue> {
 /// Copy an attribute that may be a `CFString`, `CFNumber`, or `CFBoolean`.
 ///
 /// The returned pair lets the tree walker preserve its historical CFString-only
-/// markdown while using the same single AX read for structured control state.
+/// text while using the same single AX read for structured control state.
 /// Numbers render without a trailing `.0` when integral (`8`, not `8.0`), and
 /// booleans render as `1`/`0` to match AppKit's two-state controls.
 ///
@@ -502,7 +542,7 @@ pub unsafe fn copy_action_names_checked(element: AXUIElementRef) -> Result<Vec<S
     let names = (!names.is_null()).then(|| CFArray::<CFStr>::wrap_under_create_rule(names));
     match names {
         Some(names) if err == kAXErrorSuccess => {
-            Ok(names.iter().map(|name| name.to_string()).collect())
+            Ok(names.iter().map(|name| lossy_string(&name)).collect())
         }
         _ if err == kAXErrorSuccess => Err(kAXErrorFailure),
         _ => Err(err),
@@ -623,6 +663,47 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
     unsafe { super::exact_target::owning_window_id(*copy_element_attr(*app, "AXFocusedWindow")?) }
 }
 
+/// Like [`focused_window_id_of_pid`], clamping each AX IPC to `deadline` and
+/// returning `None` immediately when `cancel` is set or `deadline` has elapsed.
+pub(crate) fn focused_window_id_of_pid_within(
+    pid: i32,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<super::exact_target::AxWindowId> {
+    use super::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return None;
+    }
+    let app = Ax::app(pid)?;
+    let _reset_app = deadline.map(|_| ElementTimeoutReset::new(&app));
+    unsafe { apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    let window = unsafe { copy_element_attr(*app, "AXFocusedWindow")? };
+    let _reset_window = deadline.map(|_| ElementTimeoutReset::new(&window));
+    unsafe { super::exact_target::owning_window_id_within(*window, deadline, cancel) }
+        .ok()
+        .flatten()
+}
+
+/// Wait, for at most `within`, until `pid`'s main thread has turned its run
+/// loop: it answers accessibility requests there, between other work, so what
+/// it was handling when asked is done once it answers. This orders the caller
+/// after work the app already started, such as an activation it announced or an
+/// action it performed; input still on its way to the app is not covered.
+pub(crate) fn main_thread_turn(pid: i32, within: std::time::Duration) {
+    if within.is_zero() {
+        return;
+    }
+    // macOS treats `0.0` as resetting to the default (~6 s) timeout.
+    let seconds = within
+        .as_secs_f32()
+        .max(super::responsiveness::MIN_AX_MESSAGING_TIMEOUT_SECONDS);
+    if let Some(app) = Ax::app_within(pid, seconds) {
+        let _ = unsafe { copy_bool_attr(*app, "AXFrontmost") };
+    }
+}
+
 /// Put `pid`'s focused window (else its main window) back on top of the
 /// window order through the app's own `AXRaise`.
 ///
@@ -658,7 +739,10 @@ fn raise_focused_window_of_pid_here(pid: i32) -> bool {
             return false;
         };
         window.set_timeout(TIMEOUT_SECONDS);
-        perform_action(*window, "AXRaise") == kAXErrorSuccess
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+        let ok = perform_action(*window, "AXRaise") == kAXErrorSuccess;
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+        ok
     }
 }
 
@@ -681,11 +765,209 @@ fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
         let Some(target) = Ax::app(pid).and_then(|app| listed_window(*app, window_id)) else {
             return false;
         };
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
         let raised = perform_action(*target, "AXRaise") == kAXErrorSuccess;
         let main = set_bool_attr_true(*target, "AXMain") == kAXErrorSuccess;
         let focused = set_bool_attr_true(*target, "AXFocused") == kAXErrorSuccess;
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
         raised || main || focused
     }
+}
+
+/// Bound on each AX call that reads or clears a window's minimized state, and
+/// on finding the window.
+const MINIMIZED_TIMEOUT_SECONDS: f32 = 1.0;
+
+/// One window of `pid`, found once for repeated reads and writes of its
+/// `AXMinimized`, so that a poll does not list every window of the app each
+/// time. It is looked up again only when the app says the element is gone.
+pub(crate) struct DockWindow {
+    pid: i32,
+    window_id: u32,
+    window: Option<Ax>,
+}
+
+impl DockWindow {
+    pub(crate) fn new(pid: i32, window_id: u32) -> Self {
+        Self {
+            pid,
+            window_id,
+            window: None,
+        }
+    }
+
+    /// Whether the window sits in the Dock. `None` when the app does not
+    /// answer, exposes no such window, or gives it no `AXMinimized`.
+    pub(crate) fn minimized(&mut self) -> Option<bool> {
+        self.ask(|window| unsafe { read_minimized(**window) })
+            .ok()
+            .flatten()
+    }
+
+    /// Ask the app to take the window out of the Dock. `AXRaise`, `AXMain`
+    /// and `AXFocused` leave a minimized window there. The answer to the write
+    /// is only a receipt: read [`Self::minimized`] for the effect.
+    ///
+    /// When the window is this process's own, the write runs on the AppKit
+    /// main queue.
+    pub(crate) fn unminimize(&mut self) {
+        let pid = self.pid;
+        let _ = self.ask(|window| {
+            let window = window.clone();
+            let error =
+                super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                    let error = unsafe { set_bool_attr(*window, "AXMinimized", false) };
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                    error
+                })
+                .unwrap_or(kAXErrorCannotComplete);
+            (error == kAXErrorSuccess).then_some(()).ok_or(error)
+        });
+    }
+
+    fn ask<T>(&mut self, call: impl Fn(&Ax) -> Result<T, AXError>) -> Result<T, AXError> {
+        let (pid, window_id) = (self.pid, self.window_id);
+        ask_resolved(&mut self.window, || find_dock_window(pid, window_id), call)
+    }
+}
+
+/// Call the held element, finding it first when there is none or when the
+/// app answers that the held one no longer exists.
+fn ask_resolved<W, T>(
+    held: &mut Option<W>,
+    find: impl FnOnce() -> Option<W>,
+    call: impl Fn(&W) -> Result<T, AXError>,
+) -> Result<T, AXError> {
+    if let Some(window) = held {
+        match call(window) {
+            Err(kAXErrorInvalidUIElement) => *held = None,
+            answer => return answer,
+        }
+    }
+    call(held.insert(find().ok_or(kAXErrorInvalidUIElement)?))
+}
+
+fn find_dock_window(pid: i32, window_id: u32) -> Option<Ax> {
+    let app = Ax::app(pid)?;
+    // Without a deadline the lookup allows each call its own longer timeout.
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs_f32(MINIMIZED_TIMEOUT_SECONDS);
+    let read = unsafe { copy_ax_windows_including_within(*app, pid, window_id, Some(deadline)) };
+    let (window, _) = read
+        .windows
+        .into_iter()
+        .find(|(_, id)| *id == Some(Some(window_id)))?;
+    window.set_timeout(MINIMIZED_TIMEOUT_SECONDS);
+    Some(window)
+}
+
+/// `AXMinimized` in one call; `None` when the element has no such value.
+unsafe fn read_minimized(window: AXUIElementRef) -> Result<Option<bool>, AXError> {
+    Ok(read_optional_attr(window, "AXMinimized")?.and_then(|value| bool_of(&value)))
+}
+
+/// What a window in the Dock is to its app, the one to restore first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DockRank {
+    Main,
+    Standard,
+    /// A dialog or a panel.
+    Other,
+}
+
+/// The windows an app lists, by whether they sit in the Dock.
+#[derive(Debug, Default)]
+pub(crate) struct DockScan {
+    /// In the order the app lists them. One without an id can't be addressed.
+    pub(crate) minimized: Vec<(Option<u64>, DockRank)>,
+    pub(crate) open: Vec<u64>,
+    /// The list and the state of every window in it could be read.
+    pub(crate) complete: bool,
+}
+
+/// Which windows of `pid` sit in the Dock, as `AXWindows` lists them.
+pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
+    let Some(app) = Ax::app_within(pid, MINIMIZED_TIMEOUT_SECONDS) else {
+        return DockScan::default();
+    };
+    unsafe {
+        let (minimized, open, complete) =
+            sort_by_minimized(copy_ax_windows_or_error(*app), |window| {
+                window.set_timeout(MINIMIZED_TIMEOUT_SECONDS);
+                read_minimized(**window)
+            });
+        // Only a minimized window has to be told from the main one.
+        let main = (!minimized.is_empty())
+            .then(|| copy_element_attr(*app, "AXMainWindow"))
+            .flatten();
+        DockScan {
+            minimized: minimized
+                .iter()
+                .filter_map(|window| {
+                    let window_id = match ax_get_window_id_checked(**window) {
+                        // It closed after it was read.
+                        Err(kAXErrorInvalidUIElement) => return None,
+                        answer => answer.ok().flatten(),
+                    };
+                    let subrole = copy_string_attr(**window, "AXSubrole");
+                    let rank = if main.as_ref() == Some(window) {
+                        DockRank::Main
+                    } else if subrole.as_deref() == Some("AXStandardWindow") {
+                        DockRank::Standard
+                    } else {
+                        DockRank::Other
+                    };
+                    Some((window_id.map(u64::from), rank))
+                })
+                .collect(),
+            open: open
+                .iter()
+                .filter_map(|window| ax_get_window_id(**window).map(u64::from))
+                .collect(),
+            complete,
+        }
+    }
+}
+
+/// Split `windows` into the minimized and the open ones, and say whether
+/// every one of them could be read.
+fn sort_by_minimized<W>(
+    windows: Result<Vec<W>, AXError>,
+    mut minimized: impl FnMut(&W) -> Result<Option<bool>, AXError>,
+) -> (Vec<W>, Vec<W>, bool) {
+    let (mut docked, mut open) = (Vec::new(), Vec::new());
+    let windows = match windows {
+        Ok(windows) => windows,
+        // An app without the attribute has no windows to minimize.
+        Err(error) => return (docked, open, is_absent_value_error(error)),
+    };
+    let mut complete = true;
+    for window in windows {
+        let started = std::time::Instant::now();
+        match minimized(&window) {
+            Ok(Some(true)) => docked.push(window),
+            // A window without the attribute cannot be minimized.
+            Ok(_) => open.push(window),
+            // It closed after it was listed.
+            Err(kAXErrorInvalidUIElement) => {}
+            Err(error) => {
+                complete = false;
+                // Every further read would wait out its timeout as well.
+                let stopped_answering = super::responsiveness::classify_ipc_error(
+                    error,
+                    started.elapsed(),
+                    MINIMIZED_TIMEOUT_SECONDS,
+                    None,
+                    std::time::Instant::now(),
+                );
+                if stopped_answering.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    (docked, open, complete)
 }
 
 /// The window `AXWindows` of `app` lists under `window_id`.
@@ -699,6 +981,43 @@ pub unsafe fn listed_window(app: AXUIElementRef, window_id: u32) -> Option<Ax> {
         .find(|window| ax_get_window_id(**window) == Some(window_id))
 }
 
+/// Like [`listed_window`], clamping `app` and each queried window handle to
+/// `deadline` and stopping early when `cancel` is set or `deadline` expires.
+///
+/// # Safety
+///
+/// `app` must be a valid application element.
+pub(crate) unsafe fn listed_window_within(
+    app: AXUIElementRef,
+    window_id: u32,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Ax> {
+    use super::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, RawTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
+        return None;
+    }
+    let _reset_app = deadline.map(|_| RawTimeoutReset::new(app));
+    apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
+    for window in copy_ax_windows(app) {
+        if is_cancelled() {
+            return None;
+        }
+        let matched = {
+            let _reset_win = deadline.map(|_| ElementTimeoutReset::new(&window));
+            apply_messaging_timeout(*window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
+            ax_get_window_id(*window) == Some(window_id)
+        };
+        if matched {
+            return Some(window);
+        }
+    }
+    None
+}
+
 /// The CGWindowID of the window that holds `pid`'s focused UI element
 /// (`AXFocusedUIElement` → `AXWindow`). `None` when the app reports no focused
 /// element: a LibreOffice that has never been active names a focused window
@@ -706,6 +1025,38 @@ pub unsafe fn listed_window(app: AXUIElementRef, window_id: u32) -> Option<Ax> {
 pub fn focused_element_window_id_of_pid(pid: i32) -> Option<u32> {
     let element = focused_element_of_pid(pid)?;
     unsafe { ax_get_window_id(*copy_element_attr(*element, "AXWindow")?) }
+}
+
+/// Like [`focused_element_window_id_of_pid`], clamping each AX IPC to `deadline`
+/// and returning `None` immediately when `cancel` is set or `deadline` expires.
+pub(crate) fn focused_element_window_id_of_pid_within(
+    pid: i32,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<u32> {
+    use super::responsiveness::{
+        apply_messaging_timeout, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
+        return None;
+    }
+    let app = Ax::app(pid)?;
+    let _reset_app = deadline.map(|_| ElementTimeoutReset::new(&app));
+    unsafe { apply_messaging_timeout(*app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    let element = unsafe { copy_element_attr(*app, "AXFocusedUIElement")? };
+    if is_cancelled() {
+        return None;
+    }
+    let _reset_element = deadline.map(|_| ElementTimeoutReset::new(&element));
+    unsafe { apply_messaging_timeout(*element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    let window = unsafe { copy_element_attr(*element, "AXWindow")? };
+    if is_cancelled() {
+        return None;
+    }
+    let _reset_window = deadline.map(|_| ElementTimeoutReset::new(&window));
+    unsafe { apply_messaging_timeout(*window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)? };
+    unsafe { ax_get_window_id(*window) }
 }
 
 /// Whether `pid`'s keyboard focus is in an inline editor of `target`: a text
@@ -777,7 +1128,17 @@ pub unsafe fn copy_children_checked(element: AXUIElementRef) -> Result<Vec<Ax>, 
 ///
 /// `element` must be valid.
 pub unsafe fn copy_children_limited(element: AXUIElementRef, max: usize) -> Vec<Ax> {
-    let attr = CFStr::new("AXChildren");
+    copy_elements_limited(element, "AXChildren", max).unwrap_or_default()
+}
+
+/// As for `copy_children_limited`, preserving failures so a bounded, partial
+/// walk cannot be mistaken for a complete inventory of the browser chrome.
+pub(super) unsafe fn copy_elements_limited(
+    element: AXUIElementRef,
+    name: &str,
+    max: usize,
+) -> Result<Vec<Ax>, AXError> {
+    let attr = CFStr::new(name);
     let mut value: CFArrayRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValues(
         element,
@@ -786,10 +1147,13 @@ pub unsafe fn copy_children_limited(element: AXUIElementRef, max: usize) -> Vec<
         CFIndex::try_from(max).unwrap_or(CFIndex::MAX),
         &mut value,
     );
-    if err != kAXErrorSuccess || value.is_null() {
-        return vec![];
+    if is_absent_value_error(err) {
+        return Ok(Vec::new());
     }
-    elements_of(&CFType::wrap_under_create_rule(value as CFTypeRef)).unwrap_or_default()
+    if err != kAXErrorSuccess || value.is_null() {
+        return Err(err);
+    }
+    elements_of(&CFType::wrap_under_create_rule(value as CFTypeRef)).ok_or(kAXErrorFailure)
 }
 
 /// The AX elements of an array; `None` when `value` is not one.
@@ -1019,32 +1383,6 @@ pub enum AccessibilityOptIn {
     /// The app rejected both attributes.
     Refused,
     NotAccepted,
-}
-
-/// Signal to a Chromium/Electron application root that a real assistive client
-/// is present so it materializes its full web-content accessibility tree.
-///
-/// Checks `is_chromium_family` before issuing any AX IPC so native AppKit,
-/// Catalyst, and WebKit applications never pay an opt-in round trip (or a full
-/// messaging timeout when busy) and never receive `AXEnhancedUserInterface`.
-///
-/// `AXManualAccessibility` is the modern opt-in with no screen-reader side
-/// effects; `AXEnhancedUserInterface` is the legacy fallback some Electron
-/// builds expose instead (the modern attribute returns
-/// `kAXErrorAttributeUnsupported` on those builds).
-///
-/// # Safety
-///
-/// `app_element` must be a valid, live application `AXUIElementRef`.
-pub unsafe fn enable_chromium_accessibility(
-    app_element: AXUIElementRef,
-    is_chromium_family: impl FnOnce() -> bool,
-) -> AccessibilityOptIn {
-    choose_accessibility_opt_in(
-        |attr| set_bool_attr_true(app_element, attr),
-        is_chromium_family,
-        |attr| copy_bool_attr(app_element, attr) == Some(true),
-    )
 }
 
 /// [`enable_chromium_accessibility`] with every AX IPC clamped to `deadline`.
@@ -1588,6 +1926,24 @@ pub unsafe fn copy_ax_windows_including_or_error(
     )
 }
 
+/// Cached `_AXUIElementGetWindow` result for an `AXWindows` entry: `Some(id)`
+/// reuses a prior read (including `Some(None)` for an unmappable element);
+/// `None` requests a fresh lookup.
+pub(crate) type CachedAxWindowId = Option<Option<u32>>;
+
+/// Pre-fetched `AXWindows` list paired with optional cached window ids.
+pub(crate) type ListedAxWindows = Result<Vec<(Ax, CachedAxWindowId)>, AXError>;
+
+/// Result of [`copy_ax_window_union_from_listed`]: deduplicated `(element,
+/// cached_window_id)` pairs (avoiding a second `_AXUIElementGetWindow` IPC),
+/// completeness flag, and `AXFocusedWindow` if `referenced_windows` already
+/// read it.
+pub(crate) struct AxWindowUnion {
+    pub(crate) windows: Vec<(Ax, Option<u32>)>,
+    pub(crate) complete: bool,
+    pub(crate) focused_window: Option<Ax>,
+}
+
 /// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
 /// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's `AXWindow`,
 /// deduplicated by CGWindowID. When `requested` is given and none of those
@@ -1614,17 +1970,75 @@ pub unsafe fn copy_ax_window_union(
     pid: i32,
     requested: Option<u32>,
 ) -> (Vec<Ax>, bool) {
+    let listed = copy_ax_windows_or_error(app)
+        .map(|windows| windows.into_iter().map(|window| (window, None)).collect());
+    let union = copy_ax_window_union_from_listed(pid, listed, requested);
+    (
+        union
+            .windows
+            .into_iter()
+            .map(|(window, _)| window)
+            .collect(),
+        union.complete,
+    )
+}
+
+/// [`copy_ax_window_union`] starting from an already-fetched `AXWindows` read
+/// whose elements may carry cached `Option<Option<u32>>` window ids (`Some(id)`
+/// reuses a prior `_AXUIElementGetWindow` result including `Some(None)`; `None`
+/// queries `_AXUIElementGetWindow` once).
+/// Reuses the single `AXFocusedWindow` read performed while scanning
+/// `referenced_windows` so callers do not issue a duplicate IPC.
+///
+/// # Safety
+///
+/// Every element in `listed` must be a valid `AXUIElementRef` belonging to `pid`.
+pub(crate) unsafe fn copy_ax_window_union_from_listed(
+    pid: i32,
+    listed: ListedAxWindows,
+    requested: Option<u32>,
+) -> AxWindowUnion {
+    copy_ax_window_union_from_listed_within(pid, listed, requested, None)
+}
+
+/// [`copy_ax_window_union_from_listed`] with its probe deadline clamped to
+/// `caller_deadline.min(now + REMOTE_TOKEN_PROBE_DEADLINE)`.
+///
+/// # Safety
+///
+/// Every element in `listed` must be a valid `AXUIElementRef` belonging to `pid`.
+pub(crate) unsafe fn copy_ax_window_union_from_listed_within(
+    pid: i32,
+    listed: ListedAxWindows,
+    requested: Option<u32>,
+    caller_deadline: Option<std::time::Instant>,
+) -> AxWindowUnion {
     let mut complete = true;
-    let listed = match copy_ax_windows_or_error(app) {
+    let listed = match listed {
         Ok(windows) => windows,
         // Accessibility is off for this process: every other read fails too.
-        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), false),
+        Err(error) if error == kAXErrorAPIDisabled => {
+            return AxWindowUnion {
+                windows: Vec::new(),
+                complete: false,
+                focused_window: None,
+            };
+        }
         Err(_) => {
             complete = false;
             Vec::new()
         }
     };
-    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    let now = std::time::Instant::now();
+    let cap = now + REMOTE_TOKEN_PROBE_DEADLINE;
+    let deadline = caller_deadline.map_or(cap, |d| d.min(cap));
+    if now >= deadline {
+        return AxWindowUnion {
+            windows: Vec::new(),
+            complete: false,
+            focused_window: None,
+        };
+    }
     let reader = AppReader::new(pid, deadline);
     let children = || match reader.as_ref().map(AppReader::children) {
         Some(Ok(children)) => children,
@@ -1647,10 +2061,17 @@ pub unsafe fn copy_ax_window_union(
         }
         id
     };
-    let windows = union_ax_windows(
+    let windows = union_ax_windows_with_ids(
         listed,
         exposed,
-        |window| ax_get_window_id(**window),
+        |window| {
+            let reader = reader.as_ref()?;
+            if !reader.within(**window) {
+                return None;
+            }
+            let _reset = super::responsiveness::RawTimeoutReset::new(**window);
+            ax_get_window_id(**window)
+        },
         exposed_window_id,
         requested,
         |window_id| {
@@ -1661,8 +2082,23 @@ pub unsafe fn copy_ax_window_union(
             .flatten()
         },
     );
-    let complete = complete && reader.is_some_and(|reader| !reader.cut_short.get());
-    (windows, complete)
+    let (complete, focused_window) = match reader {
+        Some(reader) => {
+            let complete = complete && !reader.cut_short.get();
+            let focused = reader.focused_window.into_inner();
+            if let Some(ref fw) = focused {
+                // Restore default messaging timeout after deadline-capped read.
+                fw.set_timeout(0.0);
+            }
+            (complete, focused)
+        }
+        None => (false, None),
+    };
+    AxWindowUnion {
+        windows,
+        complete,
+        focused_window,
+    }
 }
 
 /// Reads of one application's window references that share a deadline, through
@@ -1673,6 +2109,8 @@ struct AppReader {
     deadline: std::time::Instant,
     /// The deadline or a timeout kept some read from answering.
     cut_short: std::cell::Cell<bool>,
+    /// Retained copy of `AXFocusedWindow` if read by [`Self::referenced_windows`].
+    focused_window: std::cell::RefCell<Option<Ax>>,
 }
 
 impl AppReader {
@@ -1681,6 +2119,7 @@ impl AppReader {
             app: Ax::app(pid)?,
             deadline,
             cut_short: false.into(),
+            focused_window: std::cell::RefCell::new(None),
         })
     }
 
@@ -1720,9 +2159,52 @@ impl AppReader {
         };
         ["AXFocusedWindow", "AXMainWindow"]
             .into_iter()
-            .filter_map(move |attribute| self.element(&self.app, attribute))
+            .filter_map(move |attribute| {
+                let element = self.element(&self.app, attribute)?;
+                if attribute == "AXFocusedWindow" {
+                    *self.focused_window.borrow_mut() = Some(element.clone());
+                }
+                Some(element)
+            })
             .chain(std::iter::once_with(focused_element_window).flatten())
     }
+}
+
+/// The window set of [`copy_ax_window_union`]: every `listed` element (an
+/// `AXWindows` entry, optionally carrying a pre-resolved `Option<u32>`
+/// CGWindowID) and every `exposed` element `exposed_window_id` maps, keeping
+/// the first element of each CGWindowID alongside its resolved id.
+/// `probe_off_space` runs only when `requested` is given and still missing;
+/// it decides itself whether the window qualifies for the costly probe.
+pub(crate) fn union_ax_windows_with_ids<E>(
+    listed: Vec<(E, CachedAxWindowId)>,
+    exposed: impl Iterator<Item = E>,
+    listed_window_id: impl Fn(&E) -> Option<u32>,
+    exposed_window_id: impl Fn(&E) -> Option<u32>,
+    requested: Option<u32>,
+    probe_off_space: impl FnOnce(u32) -> Option<E>,
+) -> Vec<(E, Option<u32>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut windows = Vec::new();
+    for (window, cached_id) in listed {
+        let id = cached_id.unwrap_or_else(|| listed_window_id(&window));
+        if id.is_none_or(|id| seen.insert(id)) {
+            windows.push((window, id));
+        }
+    }
+    for window in exposed {
+        if let Some(id) = exposed_window_id(&window) {
+            if seen.insert(id) {
+                windows.push((window, Some(id)));
+            }
+        }
+    }
+    if let Some(requested) = requested.filter(|id| !seen.contains(id)) {
+        if let Some(probed) = probe_off_space(requested) {
+            windows.push((probed, Some(requested)));
+        }
+    }
+    windows
 }
 
 /// The window set of [`copy_ax_window_union`]: every `listed` element (an
@@ -1730,6 +2212,7 @@ impl AppReader {
 /// keeping the first element of each CGWindowID.
 /// `probe_off_space` runs only when `requested` is given and still missing;
 /// it decides itself whether the window qualifies for the costly probe.
+#[cfg(test)]
 pub(crate) fn union_ax_windows<E>(
     listed: Vec<E>,
     exposed: impl Iterator<Item = E>,
@@ -1738,22 +2221,17 @@ pub(crate) fn union_ax_windows<E>(
     requested: Option<u32>,
     probe_off_space: impl FnOnce(u32) -> Option<E>,
 ) -> Vec<E> {
-    let mut seen = std::collections::HashSet::new();
-    let mut windows = Vec::new();
-    for window in listed {
-        if listed_window_id(&window).is_none_or(|id| seen.insert(id)) {
-            windows.push(window);
-        }
-    }
-    for window in exposed {
-        if exposed_window_id(&window).is_some_and(|id| seen.insert(id)) {
-            windows.push(window);
-        }
-    }
-    if let Some(requested) = requested.filter(|id| !seen.contains(id)) {
-        windows.extend(probe_off_space(requested));
-    }
-    windows
+    union_ax_windows_with_ids(
+        listed.into_iter().map(|window| (window, None)).collect(),
+        exposed,
+        listed_window_id,
+        exposed_window_id,
+        requested,
+        probe_off_space,
+    )
+    .into_iter()
+    .map(|(window, _)| window)
+    .collect()
 }
 
 /// The requested window when `AXWindows` did not list it.
@@ -1793,7 +2271,7 @@ pub(crate) fn find_unlisted_window<E>(
 /// on-screen window the app lists there but not in `AXWindows`.
 /// It shares the probe's `deadline`: each read waits at most the time left,
 /// so an app that stops answering cannot hold the lookup past it.
-fn copy_app_window_by_attribute(
+pub(crate) fn copy_app_window_by_attribute(
     pid: i32,
     window_id: u32,
     deadline: std::time::Instant,
@@ -1815,6 +2293,7 @@ mod tests {
     use super::*;
 
     use crate::windows::WindowSpaceView;
+    use core_foundation::string::CFStringCreateWithCharacters;
 
     /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
     type Fake = (&'static str, Option<u32>);
@@ -1838,6 +2317,37 @@ mod tests {
             },
         );
         (windows, probed)
+    }
+
+    #[test]
+    fn short_and_long_ax_strings_preserve_embedded_nuls_and_unicode() {
+        for n in [0, 58, 59, 60, 61, 62, 63, 64, 4096] {
+            let text = format!("{}\0中😀", "x".repeat(n));
+            assert_eq!(lossy_string(&CFStr::new(&text)), text);
+        }
+    }
+
+    #[test]
+    fn half_an_emoji_reads_as_a_replacement_character() {
+        for (utf16, expected) in [
+            (&[0x48, 0x69, 0xD83D][..], "Hi\u{FFFD}"),
+            (&[0xDE00, 0x48, 0x69][..], "\u{FFFD}Hi"),
+            (&[0x48, 0xD83D, 0xDE00][..], "H\u{1F600}"),
+            (&[][..], ""),
+        ] {
+            let value = unsafe {
+                CFStr::wrap_under_create_rule(CFStringCreateWithCharacters(
+                    std::ptr::null(),
+                    utf16.as_ptr(),
+                    utf16.len() as CFIndex,
+                ))
+            }
+            .into_CFType();
+            assert_eq!(string_of(&value).as_deref(), Some(expected));
+            let stringish = stringish_of(&value).unwrap();
+            assert_eq!(stringish.string_value.as_deref(), Some(expected));
+            assert_eq!(stringish.state_value, expected);
+        }
     }
 
     /// Every unlisted `AXWindow` the app exposes joins the set, not only the
@@ -1992,6 +2502,92 @@ mod tests {
             run(kAXErrorFailure, true),
             (AccessibilityOptIn::NotAccepted, manual_only)
         );
+    }
+
+    #[test]
+    fn a_dock_window_is_found_once_and_again_only_when_its_element_is_gone() {
+        let finds = std::cell::Cell::new(0);
+        let mut held = None;
+        let mut ask = |answer: fn(u32) -> Result<bool, AXError>| {
+            let find = || {
+                finds.set(finds.get() + 1);
+                Some(finds.get())
+            };
+            ask_resolved(&mut held, find, |window| answer(*window))
+        };
+        for _ in 0..50 {
+            assert_eq!(ask(|_| Ok(true)), Ok(true));
+        }
+        assert_eq!(
+            ask(|_| Err(kAXErrorCannotComplete)),
+            Err(kAXErrorCannotComplete)
+        );
+        assert_eq!(finds.get(), 1, "a slow answer keeps the element");
+
+        let stale = |window| match window {
+            1 => Err(kAXErrorInvalidUIElement),
+            _ => Ok(false),
+        };
+        assert_eq!(ask(stale), Ok(false));
+        assert_eq!(finds.get(), 2);
+        assert_eq!(ask(stale), Ok(false));
+        assert_eq!(finds.get(), 2);
+
+        let none = ask_resolved(&mut None::<u32>, || None, |_| Ok(true));
+        assert_eq!(none, Err(kAXErrorInvalidUIElement));
+    }
+
+    #[test]
+    fn an_app_without_ax_windows_has_none_minimized_but_a_refused_read_is_unknown() {
+        let sort =
+            |windows| sort_by_minimized::<u32>(windows, |_| panic!("there is no window to read"));
+        for (windows, complete) in [
+            (Ok(Vec::new()), true),
+            (Err(kAXErrorNoValue), true),
+            (Err(kAXErrorAttributeUnsupported), true),
+            (Err(kAXErrorAPIDisabled), false),
+            (Err(kAXErrorCannotComplete), false),
+        ] {
+            assert_eq!(sort(windows), (Vec::new(), Vec::new(), complete));
+        }
+    }
+
+    #[test]
+    fn a_window_that_closes_or_fails_mid_scan_does_not_hide_a_minimized_one() {
+        let mut reads = 0;
+        let sorted = sort_by_minimized(Ok(vec![1, 2, 3, 4]), |window| {
+            reads += 1;
+            match window {
+                1 => Err(kAXErrorInvalidUIElement),
+                2 => Ok(None),
+                3 => Ok(Some(false)),
+                _ => Ok(Some(true)),
+            }
+        });
+        assert_eq!(sorted, (vec![4], vec![2, 3], true));
+        assert_eq!(reads, 4, "each window is read once");
+
+        // Another failure leaves the scan incomplete, and still goes on.
+        for error in [kAXErrorFailure, kAXErrorCannotComplete] {
+            let sorted = sort_by_minimized(Ok(vec![1, 2]), |window| match window {
+                1 => Err(error),
+                _ => Ok(Some(true)),
+            });
+            assert_eq!(sorted, (vec![2], Vec::new(), false));
+        }
+    }
+
+    #[test]
+    fn a_scan_stops_at_an_app_that_stopped_answering_and_keeps_what_it_found() {
+        let sorted = sort_by_minimized(Ok(vec![1, 2, 3]), |window| match window {
+            1 => Ok(Some(true)),
+            2 => {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                Err(kAXErrorCannotComplete)
+            }
+            _ => panic!("the app no longer answers"),
+        });
+        assert_eq!(sorted, (vec![1], Vec::new(), false));
     }
 
     #[test]

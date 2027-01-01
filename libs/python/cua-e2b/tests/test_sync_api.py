@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
 import time
 
 import pytest
@@ -16,9 +17,11 @@ from e2b import (
     PtySize,
     Sandbox,
     SandboxException,
+    TimeoutException,
 )
 from e2b._backend import set_backend
 from e2b.sandbox.filesystem.filesystem import FileStreamReader
+from e2b.sandbox_sync._loop import Loop
 from e2b.sandbox_sync.commands.command_handle import CommandHandle
 from fake_backend import FakeBackend
 
@@ -97,6 +100,67 @@ def test_stdin_and_stream_input(backend):
     with pytest.raises(InvalidArgumentException, match="iterable of str or bytes chunks"):
         sb.commands.stream_input(h.pid, "abc")
     h.kill()
+
+
+def _input_target(sb, kind):
+    if kind == "pty":
+        return sb.pty.create(PtySize(rows=24, cols=80))
+    return sb.commands.run("forever", background=True, stdin=True, timeout=0)
+
+
+@pytest.mark.parametrize("kind", ["commands", "pty"])
+def test_streamed_input_is_read_in_the_thread_of_the_caller(backend, kind):
+    sb = Sandbox.create(template="w")
+    h = _input_target(sb, kind)
+    threads = []
+
+    def chunks():
+        # On the loop thread, a call of the sandbox in here would never return.
+        threads.append(threading.current_thread())
+        yield b"a"
+        threads.append(threading.current_thread())
+
+    getattr(sb, kind).stream_input(h.pid, chunks())
+    assert threads == [threading.current_thread()] * 2
+    h.kill()
+
+
+@pytest.mark.parametrize("kind", ["commands", "pty"])
+def test_a_failing_input_iterable_leaves_no_open_stream(backend, kind):
+    sb = Sandbox.create(template="w")
+    h = _input_target(sb, kind)
+
+    def chunks():
+        yield b"a"
+        raise OSError("disk gone")
+
+    async def streams():
+        await asyncio.sleep(0)
+        names = [t.get_coro().__qualname__ for t in asyncio.all_tasks()]
+        return names.count("AsyncCommandInputHandle._run")
+
+    before = Loop.run(streams())
+    with pytest.raises(OSError, match="disk gone"):
+        getattr(sb, kind).stream_input(h.pid, chunks())
+    assert Loop.run(streams()) == before
+    h.kill()
+
+
+@pytest.mark.parametrize("read", [lambda h: h.wait(), list], ids=["wait", "iterate"])
+@pytest.mark.parametrize("kind", ["commands", "pty"])
+def test_connect_timeout_ends_the_stream_but_not_the_command(backend, kind, read):
+    sb = Sandbox.create(template="w")
+    h = _input_target(sb, kind)
+    connected = getattr(sb, kind).connect(h.pid, timeout=0.3)
+    # Without the timeout the read would never return: fail instead of hanging.
+    guard = threading.Timer(5, connected.disconnect)
+    guard.start()
+    try:
+        with pytest.raises(TimeoutException):
+            read(connected)
+    finally:
+        guard.cancel()
+    assert getattr(sb, kind).kill(h.pid) is True  # still running
 
 
 def test_pty_output_through_the_handle(backend):

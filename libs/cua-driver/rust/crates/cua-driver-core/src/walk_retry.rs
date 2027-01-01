@@ -19,7 +19,7 @@ pub struct UnresponsiveWalkRetry {
     /// Maximum number of retries after the first timed-out attempt.
     pub max_retries: u32,
     /// Grace pause before each retry, matching
-    /// [`crate::background_retry::RetryPolicy::DEFAULT`].
+    /// [`crate::background_input::RetryPolicy::DEFAULT`].
     pub pause: Duration,
 }
 
@@ -144,7 +144,7 @@ mod tests {
     fn default_pause_matches_background_retry_unresponsive_pause() {
         assert_eq!(
             UnresponsiveWalkRetry::DEFAULT.pause,
-            crate::background_retry::RetryPolicy::DEFAULT.unresponsive_pause
+            crate::background_input::RetryPolicy::DEFAULT.unresponsive_pause
         );
     }
 }

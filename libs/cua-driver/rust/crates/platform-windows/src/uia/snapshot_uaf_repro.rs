@@ -33,7 +33,7 @@
 
 use super::{RetainedElement, SnapshotKind, Snapshots, UiaSnapshot};
 use cua_driver_core::element_token::{token_for, ResolvedElement};
-use cua_driver_core::recording::EvidenceSource;
+use cua_driver_core::recording::{ElementAddress, EvidenceSource};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -48,6 +48,10 @@ struct FakeVtbl {
         unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
+    /// The `IUIAutomationElement` slots before `GetCurrentPattern`. No test
+    /// calls them.
+    unused: [usize; 13],
+    get_current_pattern: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT,
 }
 
 #[repr(C)]
@@ -90,10 +94,22 @@ unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
     (prev - 1).max(0) as u32
 }
 
+/// As UIA answers for an element without the pattern: success, and no pattern.
+unsafe extern "system" fn fake_get_current_pattern(
+    _this: *mut c_void,
+    _pattern: i32,
+    pattern: *mut *mut c_void,
+) -> HRESULT {
+    *pattern = std::ptr::null_mut();
+    HRESULT(0)
+}
+
 static VTBL: FakeVtbl = FakeVtbl {
     query_interface: fake_query_interface,
     add_ref: fake_add_ref,
     release: fake_release,
+    unused: [0; 13],
+    get_current_pattern: fake_get_current_pattern,
 };
 
 /// Allocate a fake COM object with refcount 1 (the single ref the cache "owns",
@@ -395,19 +411,22 @@ async fn detached_worker_keeps_only_admitted_target_and_geometry() {
 
 #[test]
 fn recording_metadata_uses_snapshot_without_native_geometry() {
-    cua_driver_core::tool::with_runtime_scope("windows-recording-metadata-test".into(), || {
+    cua_driver_core::wire::with_runtime_scope("windows-recording-metadata-test".into(), || {
         let hits = Box::leak(Box::new(AtomicUsize::new(0)));
-        let native = crate::tools::backend::Native {
-            state: crate::tools::ToolState::new(None),
-        };
+        let native = crate::os::Native::for_test();
         let cache = &native.state.snapshots;
         cua_driver_core::observations::register_runtime_store(cache);
         let ptr = make_fake(hits);
         let id = cache.publish(PID as i32, HWND, snapshot_with(vec![ptr]));
-        let args = serde_json::json!({"element_token": token_for(id, 0)});
-        assert_eq!(native.element(PID as i64, &args, false), Some((HWND, None)));
+        let address = ElementAddress {
+            pid: PID as i32,
+            token: &token_for(id, 0),
+            window_id: None,
+            session: None,
+        };
+        assert_eq!(native.element(address, false), Some((HWND, None)));
         cache.publish(PID as i32, HWND, snapshot_with(vec![]));
-        assert_eq!(native.element(PID as i64, &args, false), None);
+        assert_eq!(native.element(address, false), None);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     });
 }
@@ -474,21 +493,9 @@ fn walker_node(element_index: Option<usize>, element_ptr: usize) -> crate::uia::
         element_index,
         control_type: "Text".to_owned(),
         name: Some("row".to_owned()),
-        value: None,
-        automation_id: None,
-        help_text: None,
-        actions: Vec::new(),
         enabled: Some(true),
-        selected: None,
-        is_password: None,
         element_ptr,
-        center_x: 0,
-        center_y: 0,
-        rect: None,
-        msaa_role: None,
-        depth: 0,
-        parent_element_index: None,
-        in_web_content: false,
+        ..Default::default()
     }
 }
 
@@ -515,5 +522,30 @@ fn snapshot_handoff_releases_content_only_walker_references() {
     assert_eq!(snapshot.elements[0].as_ptr(), indexed);
     drop(snapshot);
     assert_eq!(refcount(indexed), 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// A scroll of an element without a ScrollPattern fails and falls back to
+/// another route. It only borrows the element, so the snapshot's reference must
+/// survive the failure.
+#[test]
+fn a_scroll_the_element_does_not_support_keeps_its_reference() {
+    let hits = Box::leak(Box::new(AtomicUsize::new(0)));
+    let ptr = make_fake(hits);
+    let snapshot = snapshot_with(vec![ptr]);
+    let scrolled = unsafe {
+        crate::uia::scroll::scroll_element(
+            ptr,
+            cua_driver_contract::ScrollDirection::Down,
+            cua_driver_contract::ScrollBy::Line,
+            1,
+            0,
+            std::time::Duration::ZERO,
+        )
+    };
+    assert!(scrolled.is_err());
+    assert_eq!(refcount(ptr), 1);
+    drop(snapshot);
+    assert_eq!(refcount(ptr), 0);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

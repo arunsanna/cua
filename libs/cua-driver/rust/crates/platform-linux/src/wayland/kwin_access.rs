@@ -34,7 +34,7 @@ impl Setting {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::On => "on",
@@ -152,6 +152,8 @@ pub fn save(setting: Setting) -> anyhow::Result<()> {
 
 /// KWin rereads its desktop-entry cache on its own schedule after
 /// `kbuildsycoca6` exits, so `on` returns once a fresh connection is granted.
+/// Nothing announces the grant: KWin keeps its bus name and sends no signal,
+/// and an open connection never gains the globals. So this asks again.
 fn wait_until_kwin_lists_windows() {
     cua_driver_core::pacing::poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
         super::kwin_capture::list_windows().ok()
@@ -496,7 +498,7 @@ pub(crate) fn desktop_entry(exe: &Path) -> anyhow::Result<String> {
 /// KWin reads desktop entries through KSycoca; rebuild it so a change applies now.
 fn refresh_service_cache() {
     let mut command = std::process::Command::new("kbuildsycoca6");
-    let Ok(mut child) = super::silent(&mut command).spawn() else {
+    let Ok(mut child) = crate::child_stdio::silent(&mut command).spawn() else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(30);

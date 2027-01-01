@@ -12,11 +12,10 @@
 //! A browser can also leave its web-document root with nothing inside it: a
 //! stalled cross-origin redirect in Safari shows the target URL in the
 //! address bar while the page stays blank and `AXWebArea` has no children
-//! until the page is reloaded (arunsanna/cua#11). [`empty_web_area_note`]
-//! turns per-web-area walk observations into one actionable hint.
-//! Adapters feed it what their walker saw; macOS records them in its AX walk.
-//! The Windows (UIA) and Linux (AT-SPI) walkers do not record per-document
-//! observations yet, so they never emit the hint.
+//! until the page is reloaded (arunsanna/cua#11). [`page_is_empty`] judges
+//! what a walk saw in each web-document root, and `get_window_state` turns
+//! that into [`EMPTY_WEB_AREA_NOTE`]. The Windows (UIA) and Linux (AT-SPI)
+//! walkers record no such observations yet, so they never report it.
 
 use serde_json::{json, Value};
 
@@ -101,23 +100,22 @@ impl WebAreaObservation {
     }
 }
 
-/// The empty-web-area hint, or `None`.
+/// Whether the window's page holds nothing.
 ///
-/// It fires only when the walk reached at least one web-document root and
-/// every one it reached was fully walked and empty. It stays silent when
-/// something else explains an empty area: a `query` projection, a walk cut
-/// short by its node or time budget, a root at or past `max_depth`, or a
-/// `web_content_pending` note that already explains the chrome-only tree.
-/// A window with no web-document root (a non-browser app) never gets it.
-pub fn empty_web_area_note(
+/// True only when the walk reached at least one web-document root and every
+/// one it reached was fully walked and empty. False when something else
+/// explains an empty area: a `query` projection, a walk cut short by its node
+/// or time budget, or a root at or past `max_depth`. A window with no
+/// web-document root (a non-browser app) has no page to be empty.
+pub fn page_is_empty(
     web_areas: &[WebAreaObservation],
     query_active: bool,
     walk_truncated: bool,
-    web_content_pending: bool,
-) -> Option<&'static str> {
-    let explained = query_active || walk_truncated || web_content_pending;
-    let empty = !web_areas.is_empty() && web_areas.iter().all(|area| area.provably_empty());
-    (!explained && empty).then_some(EMPTY_WEB_AREA_NOTE)
+) -> bool {
+    !query_active
+        && !walk_truncated
+        && !web_areas.is_empty()
+        && web_areas.iter().all(|area| area.provably_empty())
 }
 
 #[cfg(test)]
@@ -133,69 +131,45 @@ mod tests {
     }
 
     #[test]
-    fn a_fully_walked_empty_web_area_gets_the_hint() {
-        let note = empty_web_area_note(&[walked(0)], false, false, false).unwrap();
-        assert_eq!(note, EMPTY_WEB_AREA_NOTE);
-        assert!(note.contains("Cmd+R") && note.contains("Ctrl+R"));
+    fn a_fully_walked_empty_web_area_is_an_empty_page() {
+        assert!(page_is_empty(&[walked(0)], false, false));
+        assert!(EMPTY_WEB_AREA_NOTE.contains("Cmd+R") && EMPTY_WEB_AREA_NOTE.contains("Ctrl+R"));
         // Privacy-minimal: no URL or page-content placeholders.
         for leak in ["http", "://", "{"] {
-            assert!(!note.contains(leak), "note leaks {leak}: {note}");
+            assert!(!EMPTY_WEB_AREA_NOTE.contains(leak), "note leaks {leak}");
         }
     }
 
     #[test]
-    fn a_populated_web_area_gets_no_hint() {
-        assert_eq!(empty_web_area_note(&[walked(1)], false, false, false), None);
-        assert_eq!(
-            empty_web_area_note(&[walked(166)], false, false, false),
-            None
-        );
+    fn a_populated_web_area_is_not_an_empty_page() {
+        assert!(!page_is_empty(&[walked(1)], false, false));
+        assert!(!page_is_empty(&[walked(166)], false, false));
         // One populated root among several means the page did render.
-        assert_eq!(
-            empty_web_area_note(&[walked(0), walked(3)], false, false, false),
-            None
-        );
+        assert!(!page_is_empty(&[walked(0), walked(3)], false, false));
     }
 
     #[test]
-    fn a_query_read_gets_no_hint() {
-        assert_eq!(empty_web_area_note(&[walked(0)], true, false, false), None);
-    }
-
-    #[test]
-    fn a_depth_or_budget_limited_walk_gets_no_hint() {
+    fn a_query_depth_or_budget_limited_walk_proves_no_empty_page() {
+        assert!(!page_is_empty(&[walked(0)], true, false));
+        assert!(!page_is_empty(&[walked(0)], false, true));
         let beyond_depth = WebAreaObservation {
             children_within_depth: false,
             ..walked(0)
         };
-        assert_eq!(
-            empty_web_area_note(&[beyond_depth], false, false, false),
-            None
-        );
         let cut_inside = WebAreaObservation {
             incomplete_inside: true,
             ..walked(0)
         };
-        assert_eq!(
-            empty_web_area_note(&[cut_inside], false, false, false),
-            None
-        );
-        assert_eq!(empty_web_area_note(&[walked(0)], false, true, false), None);
-        // One empty root does not outweigh another the walk could not see into.
-        assert_eq!(
-            empty_web_area_note(&[walked(0), beyond_depth], false, false, false),
-            None
-        );
+        for unseen in [beyond_depth, cut_inside] {
+            assert!(!page_is_empty(&[unseen], false, false));
+            // One empty root does not outweigh another the walk could not see into.
+            assert!(!page_is_empty(&[walked(0), unseen], false, false));
+        }
     }
 
     #[test]
-    fn a_pending_web_content_note_takes_precedence() {
-        assert_eq!(empty_web_area_note(&[walked(0)], false, false, true), None);
-    }
-
-    #[test]
-    fn a_window_without_web_content_gets_no_hint() {
-        assert_eq!(empty_web_area_note(&[], false, false, false), None);
+    fn a_window_without_web_content_has_no_empty_page() {
+        assert!(!page_is_empty(&[], false, false));
     }
 
     #[test]

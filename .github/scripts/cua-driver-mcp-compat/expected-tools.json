@@ -6,14 +6,16 @@
     "computer"
   ],
   "outputSchemaCountByPlatform": {
-    "darwin": 22,
-    "linux": 23,
-    "win32": 22
+    "darwin": 26,
+    "linux": 27,
+    "win32": 26
   },
   "baseTools": [
+    "active_context",
     "bring_to_front",
     "browser_cdp",
     "browser_prepare",
+    "browser_window_tabs",
     "check_for_update",
     "check_permissions",
     "click",
@@ -25,12 +27,11 @@
     "get_browser_state",
     "get_config",
     "get_desktop_state",
-    "get_guide",
     "get_recording_state",
     "get_session",
     "get_window_state",
     "health_report",
-    "install_extension",
+    "hover",
     "invoke_menu",
     "kill_app",
     "launch_app",
@@ -40,7 +41,9 @@
     "parse_visual_regions",
     "press_key",
     "run_steps",
+    "screen_lock",
     "scroll",
+    "select_browser_tab",
     "set_agent_cursor",
     "set_config",
     "set_value",
@@ -48,8 +51,7 @@
     "start_recording",
     "start_session",
     "stop_recording",
-    "type_text",
-    "verify_state"
+    "type_text"
   ],
   "platformTools": {
     "darwin": [

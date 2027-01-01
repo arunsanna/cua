@@ -58,20 +58,18 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         // The desktop under the cursor's resting point before any overlay
         // pixel exists, for the capture-exclusion oracle below.
         let baseline = image::load_from_memory(
-            &platform_windows::capture::screenshot_display_bytes()
-                .expect("baseline screenshot_display_bytes failed"),
+            &platform_windows::capture::screenshot_display_image()
+                .and_then(|frame| frame.into_png())
+                .expect("baseline screenshot_display_image failed"),
         )
         .expect("decode baseline display screenshot")
         .to_rgba8();
 
         for (tool, arguments) in [
+            ("set_agent_cursor", serde_json::json!({"enabled": true})),
             (
-                "set_agent_cursor",
-                serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
-            ),
-            (
-                "click",
-                serde_json::json!({"button":"none",
+                "hover",
+                serde_json::json!({
                     "x": x,
                     "y": y
                 }),
@@ -104,8 +102,9 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
             "move-only overlay did not reach the top of the ordinary band"
         );
 
-        let png = platform_windows::capture::screenshot_display_bytes()
-            .expect("screenshot_display_bytes failed");
+        let png = platform_windows::capture::screenshot_display_image()
+            .and_then(|frame| frame.into_png())
+            .expect("screenshot_display_image failed");
         let image = image::load_from_memory(&png)
             .expect("decode display screenshot")
             .to_rgba8();
@@ -313,12 +312,10 @@ fn agent_cursor_move_does_not_leak_input() {
         let (_, passed) = sentinel
             .observe_desktop(|| {
                 for (tool, arguments) in [
+                    ("set_agent_cursor", serde_json::json!({"enabled": true})),
                     (
-                        "set_agent_cursor", serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
-                    ),
-                    (
-                        "click",
-                        serde_json::json!({"button":"none",
+                        "hover",
+                        serde_json::json!({
                             "x": x,
                             "y": y
                         }),

@@ -8,7 +8,7 @@
 //! on interactive desktops where the requested browser is installed.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -543,22 +543,73 @@ fn browser_http_json(port: u16, path: &str) -> Result<serde_json::Value, String>
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|error| format!("request harness CDP endpoint {path}: {error}"))?;
-    let mut response = Vec::new();
-    if let Err(error) = stream.read_to_end(&mut response) {
-        if !matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ) {
-            return Err(format!("read harness CDP endpoint {path}: {error}"));
+    read_browser_http_json(stream)
+        .map_err(|error| format!("read harness CDP endpoint {path}: {error}"))
+}
+
+fn read_browser_http_json(stream: impl Read) -> io::Result<serde_json::Value> {
+    // Chromium can keep a discovery connection open despite Connection: close.
+    // Waiting for EOF then costs a full socket timeout on every /json/list poll.
+    let mut reader = BufReader::new(stream);
+    let mut length = None;
+    for line in reader.by_ref().lines() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<u64>().map_err(io::Error::other)?);
+            }
         }
     }
-    let body_start = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index + 4)
-        .ok_or_else(|| format!("CDP endpoint {path} returned no HTTP headers"))?;
-    serde_json::from_slice(&response[body_start..])
-        .map_err(|error| format!("parse CDP endpoint {path}: {error}"))
+    let mut body = Vec::new();
+    let mut payload = reader.take(length.unwrap_or(u64::MAX));
+    match payload.read_to_end(&mut body) {
+        Ok(_) if length.is_some() && payload.limit() != 0 => {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Keep the old timeout fallback only for responses without a length.
+        Err(e)
+            if length.is_none()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    serde_json::from_slice(&body).map_err(io::Error::other)
+}
+
+#[test]
+fn browser_discovery_finishes_at_content_length_without_waiting_for_eof() {
+    struct StillOpen;
+    impl Read for StillOpen {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read past the complete CDP response")
+        }
+    }
+
+    let headers = b"HTTP/1.1 200 OK\r\nContent-Length:2\r\n\r\n";
+    let response = headers.as_slice().chain(b"[]".as_slice()).chain(StillOpen);
+    assert_eq!(
+        read_browser_http_json(response).unwrap(),
+        serde_json::json!([])
+    );
+    let truncated = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n[]";
+    assert_eq!(
+        read_browser_http_json(truncated.as_slice())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+
+    let closed = b"HTTP/1.0 200 OK\r\n\r\n{}";
+    assert_eq!(
+        read_browser_http_json(closed.as_slice()).unwrap(),
+        serde_json::json!({})
+    );
 }
 
 fn browser_endpoint_url(port: u16) -> String {
@@ -752,6 +803,43 @@ fn harness_page_visibility(port: u16, url: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("no document.visibilityState for {url}"))
         .to_owned()
+}
+
+/// Each page's `document.visibilityState`, read twice 100 ms apart until both
+/// reads agree, so a window that is still being covered is not sampled.
+fn settled_page_visibility(port: u16, urls: &[&str]) -> Vec<String> {
+    let read = || {
+        urls.iter()
+            .map(|url| harness_page_visibility(port, url))
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last = read();
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let next = read();
+        if next == last {
+            return next;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "page visibility did not settle: {last:?} then {next:?}"
+        );
+        last = next;
+    }
+}
+
+/// The URL of the one page that says it is visible, if exactly one does. The
+/// driver tells covered pages from shown ones only by that answer, and takes
+/// anything but `visible` as not visible.
+fn sole_visible_url<'a>(urls: &[&'a str], states: &[String]) -> Option<&'a str> {
+    let mut visible = urls
+        .iter()
+        .zip(states)
+        .filter(|(_, state)| state.as_str() == "visible")
+        .map(|(url, _)| *url);
+    let only = visible.next()?;
+    visible.next().is_none().then_some(only)
 }
 
 fn driver_profile_root() -> PathBuf {
@@ -1733,6 +1821,88 @@ fn run_with_background_oracles(
     observation
 }
 
+fn run_browser_state(spec: &BrowserSpec) {
+    execute_case(case(&spec.name, "browser_state_snapshot"), |evidence| {
+        let html = standalone_fixture_html().replace(
+            "</body>",
+            r#"<p><span title="18 November 2026, 09:20 UTC">1 month ago</span></p></body>"#,
+        );
+        let mut fixture = launch_browser_with_html(
+            spec,
+            &format!("{}-{}-browser-state", std::env::consts::OS, spec.name),
+            html,
+        );
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        let session = format!("browser-state-{}", fixture.pid);
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let (target, tab) = bind(fixture, &session);
+            wait_for_text(&fixture.server, "lbl-counter", "counter=0");
+            let response = fixture.driver.call(
+                "get_browser_state",
+                serde_json::json!({
+                    "session":session,"pid":fixture.pid,"window_id":fixture.window_id,
+                    "refresh_target_id":target,"tab_id":tab,
+                    "include_snapshot":true,"include_screenshot":true
+                }),
+            );
+            assert!(!response.is_error(), "{}", response.text());
+            let state = response.structured();
+            assert_eq!(state["tab_id"], tab);
+            let tree = state["snapshot"].as_str().expect("indexed Chrome tree");
+            assert!(tree.contains("counter=0"), "{tree}");
+            assert!(
+                tree.contains("description=\"18 November 2026, 09:20 UTC\"")
+                    && tree.contains("StaticText \"1 month ago\""),
+                "{tree}"
+            );
+            assert!(
+                tree.lines()
+                    .any(|line| line.contains("] button \"Increment\"")
+                        && line.contains("bounds=")
+                        && line.contains("#btn-increment")),
+                "{tree}"
+            );
+            for query in ["1 month ago", "18 November 2026"] {
+                let filtered = fixture.driver.call(
+                    "get_browser_state",
+                    serde_json::json!({
+                        "session":session,"pid":fixture.pid,"window_id":fixture.window_id,
+                        "refresh_target_id":target,"tab_id":tab,
+                        "query":query
+                    }),
+                );
+                assert!(!filtered.is_error(), "query={query}: {}", filtered.text());
+                let filtered_tree = filtered.structured()["snapshot"]
+                    .as_str()
+                    .expect("filtered Chrome tree");
+                assert!(
+                    filtered_tree.contains("description=\"18 November 2026, 09:20 UTC\"")
+                        && filtered_tree.contains("StaticText \"1 month ago\""),
+                    "query={query}: {filtered_tree}"
+                );
+            }
+            assert!(state["capture_id"].as_str().is_some_and(|s| !s.is_empty()));
+            let encoded = response.raw["result"]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["mimeType"] == "image/png")
+                .expect("CDP image")["data"]
+                .as_str()
+                .unwrap();
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            let image = image::load_from_memory(&png).expect("valid page PNG");
+            assert_eq!(
+                state["coordinate_space"],
+                serde_json::json!({"width":image.width(),"height":image.height()})
+            );
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
+}
+
 fn run_roundtrip(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-roundtrip",
@@ -1911,18 +2081,213 @@ fn run_native_omnibox_select_all(spec: &BrowserSpec) {
 }
 
 #[cfg(target_os = "macos")]
+const WEB_CONTENT_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "macos")]
+const WEB_CONTENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenericEditorLookup {
+    Found(u64),
+    Pending,
+    Missing,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum GenericEditorWaitError<S> {
+    Missing(S),
+    TimedOutWhilePending(S),
+}
+
+#[cfg(target_os = "macos")]
+fn classify_generic_editor_snapshot(
+    tree_text: &str,
+    structured: &serde_json::Value,
+) -> GenericEditorLookup {
+    if let Some(index) = element_index_containing(tree_text, "generic-long-editor") {
+        GenericEditorLookup::Found(index)
+    } else if structured
+        .get("web_content_pending")
+        .is_some_and(|value| !value.is_null())
+    {
+        GenericEditorLookup::Pending
+    } else {
+        GenericEditorLookup::Missing
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_generic_editor_in_tree<S>(
+    deadline: Instant,
+    interval: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut read: impl FnMut() -> S,
+    mut classify: impl FnMut(&S) -> GenericEditorLookup,
+) -> Result<u64, GenericEditorWaitError<S>> {
+    loop {
+        let state = read();
+        match classify(&state) {
+            GenericEditorLookup::Found(index) => return Ok(index),
+            GenericEditorLookup::Pending if now() < deadline => sleep(interval),
+            GenericEditorLookup::Pending => {
+                return Err(GenericEditorWaitError::TimedOutWhilePending(state));
+            }
+            GenericEditorLookup::Missing => return Err(GenericEditorWaitError::Missing(state)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn generic_editor_poll_retries_only_while_web_content_is_pending() {
+    let pending = serde_json::json!({"web_content_pending": "still building page tree"});
+    let ready = serde_json::json!({});
+    let null_pending = serde_json::json!({"web_content_pending": null});
+
+    assert_eq!(
+        classify_generic_editor_snapshot("  [7] AXTextArea id=generic-long-editor", &ready),
+        GenericEditorLookup::Found(7)
+    );
+    assert_eq!(
+        classify_generic_editor_snapshot("  [7] AXTextArea id=generic-long-editor", &pending),
+        GenericEditorLookup::Found(7)
+    );
+    assert_eq!(
+        classify_generic_editor_snapshot("  [1] AXToolbar", &pending),
+        GenericEditorLookup::Pending
+    );
+    assert_eq!(
+        classify_generic_editor_snapshot("  [1] AXToolbar", &ready),
+        GenericEditorLookup::Missing
+    );
+    assert_eq!(
+        classify_generic_editor_snapshot("  [1] AXToolbar", &null_pending),
+        GenericEditorLookup::Missing
+    );
+
+    let base = Instant::now();
+    let clock = std::cell::Cell::new(base);
+    let mut sleeps = Vec::new();
+    let mut responses = vec![
+        ("chrome-only-1", GenericEditorLookup::Pending),
+        ("chrome-only-2", GenericEditorLookup::Pending),
+        ("with-editor", GenericEditorLookup::Found(42)),
+    ]
+    .into_iter();
+    let found = wait_for_generic_editor_in_tree(
+        base + Duration::from_secs(60),
+        Duration::from_millis(250),
+        || clock.get(),
+        |duration| {
+            sleeps.push(duration);
+            clock.set(clock.get() + duration);
+        },
+        || responses.next().expect("pending then found response"),
+        |(_, lookup)| *lookup,
+    );
+    assert_eq!(found, Ok(42));
+    assert_eq!(
+        sleeps,
+        vec![Duration::from_millis(250), Duration::from_millis(250)]
+    );
+
+    let mut missing_calls = 0;
+    let missing = wait_for_generic_editor_in_tree(
+        base + Duration::from_secs(60),
+        Duration::from_millis(250),
+        || base,
+        |_| panic!("must not sleep when web_content_pending is absent"),
+        || {
+            missing_calls += 1;
+            "materialized-without-editor"
+        },
+        |_| GenericEditorLookup::Missing,
+    );
+    assert_eq!(
+        missing,
+        Err(GenericEditorWaitError::Missing(
+            "materialized-without-editor"
+        ))
+    );
+    assert_eq!(missing_calls, 1);
+
+    let timeout_clock = std::cell::Cell::new(base);
+    let mut timeout_calls = 0;
+    let timed_out = wait_for_generic_editor_in_tree(
+        base + Duration::from_millis(500),
+        Duration::from_millis(250),
+        || timeout_clock.get(),
+        |duration| timeout_clock.set(timeout_clock.get() + duration),
+        || {
+            timeout_calls += 1;
+            timeout_calls
+        },
+        |_| GenericEditorLookup::Pending,
+    );
+    assert_eq!(
+        timed_out,
+        Err(GenericEditorWaitError::TimedOutWhilePending(3))
+    );
+}
+
+#[cfg(target_os = "macos")]
 fn generic_editor_coordinates(fixture: &mut BrowserFixture) -> (f64, f64) {
+    // Poll without screenshots while a cold browser still reports
+    // `web_content_pending` so a slow page-tree build past the initial wait
+    // matches `web_element_token`, while a materialized tree missing the editor
+    // fails immediately.
+    let deadline = Instant::now() + WEB_CONTENT_POLL_TIMEOUT;
+    match wait_for_generic_editor_in_tree(
+        deadline,
+        WEB_CONTENT_POLL_INTERVAL,
+        Instant::now,
+        thread::sleep,
+        || {
+            let state = fixture.driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": fixture.pid as i64,
+                    "window_id": fixture.window_id,
+                    "include_screenshot": false,
+                }),
+            );
+            assert!(!state.is_error(), "native browser snapshot: {}", state.raw);
+            state
+        },
+        |state| classify_generic_editor_snapshot(state.tree_text(), state.structured()),
+    ) {
+        Ok(_) => {}
+        Err(GenericEditorWaitError::TimedOutWhilePending(state)) => {
+            panic!(
+                "generic long editor must be present in the native AX tree (timed out after {}s while web_content_pending remained set): {}",
+                WEB_CONTENT_POLL_TIMEOUT.as_secs(),
+                state.raw
+            );
+        }
+        Err(GenericEditorWaitError::Missing(state)) => {
+            panic!(
+                "generic long editor must be present in the native AX tree: {}",
+                state.raw
+            );
+        }
+    }
     let state = fixture.driver.call(
         "get_window_state",
         serde_json::json!({
             "pid": fixture.pid as i64,
             "window_id": fixture.window_id,
-
         }),
     );
     assert!(!state.is_error(), "native browser snapshot: {}", state.raw);
-    let index = element_index_containing(state.tree_text(), "generic-long-editor")
-        .expect("generic long editor must be present in the native AX tree");
+    let index =
+        element_index_containing(state.tree_text(), "generic-long-editor").unwrap_or_else(|| {
+            panic!(
+                "generic long editor must be present in the native AX tree: {}",
+                state.tree_text()
+            )
+        });
     let elements = state.structured()["elements"]
         .as_array()
         .expect("native snapshot elements");
@@ -2947,10 +3312,17 @@ fn run_multi_tab(spec: &BrowserSpec) {
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-multi-tab-{}", fixture.pid);
         let _ = bind(&mut fixture, &session);
+        // The journal keeps the entire history. Publish the loaded URL so
+        // the first document cannot satisfy the post-navigation wait.
         let second_html = standalone_fixture_html()
             .replace(
                 "<title>cua-driver Web Harness</title>",
-                "<title>cua-driver Background Harness</title>",
+                r#"<title>cua-driver Background Harness</title>
+                <script>
+                  window.addEventListener("load", () => {
+                    document.querySelector('[data-cua-id="page-marker"]').textContent = location.href;
+                  });
+                </script>"#,
             )
             .replace(
                 "</style>",
@@ -2967,7 +3339,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
             }),
         );
         assert!(created["targetId"].is_string(), "{created}");
-        wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+        wait_for_observed(&second_server, second_server.page_url());
 
         // The multi-tab fixture launches Chromium with a non-1 device scale so
         // screenshot/coordinate parity is exercised consistently in headful
@@ -3061,7 +3433,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
                 "Page.navigate",
                 serde_json::json!({"url":navigated_url}),
             );
-            wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+            wait_for_observed(&second_server, &navigated_url);
             let viewport = evaluate(
                 &mut fixture.driver,
                 &session,
@@ -3149,70 +3521,102 @@ fn run_same_title_tabs(spec: &BrowserSpec) {
         std::env::consts::OS,
         spec.name
     );
-    execute_case(
-        case(&spec.name, "same_title_tab_selection_unknown"),
-        |evidence| {
-            let mut fixture = launch_browser(spec, &scenario);
-            *evidence = recording_evidence(fixture.driver.recording_dir());
-            let session = format!("standalone-same-title-{}", fixture.pid);
-            let _ = bind(&mut fixture, &session);
-            let second_server = BrowserFixtureServer::start(&standalone_fixture_html());
-            let created = harness_cdp_call(
-                fixture.cdp_port,
-                "Target.createTarget",
-                serde_json::json!({
-                    "url": second_server.page_url(),
-                    "newWindow": false,
-                    "background": true,
-                }),
-            );
-            assert!(created["targetId"].is_string(), "{created}");
-            wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
-            bring_harness_page_to_front(fixture.cdp_port, fixture.server.page_url());
+    execute_case(case(&spec.name, "same_title_tab_selection"), |evidence| {
+        let mut fixture = launch_browser(spec, &scenario);
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        let session = format!("standalone-same-title-{}", fixture.pid);
+        let _ = bind(&mut fixture, &session);
+        let second_server = BrowserFixtureServer::start(&standalone_fixture_html());
+        let created = harness_cdp_call(
+            fixture.cdp_port,
+            "Target.createTarget",
+            serde_json::json!({
+                "url": second_server.page_url(),
+                "newWindow": false,
+                "background": true,
+            }),
+        );
+        assert!(created["targetId"].is_string(), "{created}");
+        wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+        bring_harness_page_to_front(fixture.cdp_port, fixture.server.page_url());
 
-            run_with_background_oracles(&mut fixture, |fixture| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let rebound = loop {
-                    let state = fixture.driver.call(
-                        "get_browser_state",
-                        serde_json::json!({
-                            "pid": fixture.pid as i64,
-                            "window_id": fixture.window_id,
-                            "session": session,
-                        }),
-                    );
-                    if state.structured()["tabs"]
-                        .as_array()
-                        .is_some_and(|tabs| tabs.len() >= 2)
-                    {
-                        break state;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "same-title bind failed: {}",
-                        state.raw
-                    );
-                    thread::sleep(Duration::from_millis(100));
-                };
-                assert_eq!(rebound.structured()["binding_quality"], "exact");
-                let tabs = rebound.structured()["tabs"]
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let urls = [fixture.server.page_url(), second_server.page_url()];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The driver asks each tab for its `document.visibilityState`
+            // while it binds, so read the same answer on both sides of the
+            // call and use it only if it did not change in between.
+            let (rebound, states) = loop {
+                let before = settled_page_visibility(fixture.cdp_port, &urls);
+                let state = fixture.driver.call(
+                    "get_browser_state",
+                    serde_json::json!({
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "session": session,
+                    }),
+                );
+                let after: Vec<_> = urls
+                    .iter()
+                    .map(|url| harness_page_visibility(fixture.cdp_port, url))
+                    .collect();
+                let listed = state.structured()["tabs"]
                     .as_array()
-                    .expect("same-title tab list");
-                assert!(tabs
-                    .iter()
-                    .any(|tab| tab["url"] == fixture.server.page_url()));
-                assert!(tabs
-                    .iter()
-                    .any(|tab| tab["url"] == second_server.page_url()));
+                    .is_some_and(|tabs| tabs.len() >= 2);
+                if listed && before == after {
+                    break (state, before);
+                }
                 assert!(
-                    tabs.iter().all(|tab| tab["active"].is_null()),
-                    "same-title selection must be unknown instead of guessed: {}",
+                    Instant::now() < deadline,
+                    "same-title bind failed: {} (visibility {before:?} then {after:?})",
+                    state.raw
+                );
+                thread::sleep(Duration::from_millis(100));
+            };
+            assert_eq!(rebound.structured()["binding_quality"], "exact");
+            let tabs = rebound.structured()["tabs"]
+                .as_array()
+                .expect("same-title tab list");
+            for url in urls {
+                assert!(
+                    tabs.iter().any(|tab| tab["url"] == url),
+                    "tab {url} missing: {}",
                     rebound.raw
                 );
-                Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
-            })
-        },
-    );
+            }
+            match sole_visible_url(&urls, &states) {
+                // Both tabs have the same title, so only the one page that
+                // says it is visible can tell which tab the window shows.
+                Some(shown) => {
+                    assert_eq!(
+                        shown,
+                        fixture.server.page_url(),
+                        "expected the foreground fixture tab to be the sole visible tab \
+                             (visibility {states:?}): {}",
+                        rebound.raw
+                    );
+                    for tab in tabs {
+                        assert_eq!(
+                            tab["active"],
+                            serde_json::json!(tab["url"] == shown),
+                            "the tab that reports visible must be active and the other false \
+                                 (visibility {states:?}): {}",
+                            rebound.raw
+                        );
+                    }
+                }
+                // No page or several pages say they are visible, e.g. a
+                // covered or headless window: the selection stays unknown.
+                None => assert!(
+                    tabs.iter().all(|tab| tab["active"].is_null()),
+                    "same-title selection must be unknown instead of guessed \
+                         (visibility {states:?}): {}",
+                    rebound.raw
+                ),
+            }
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
 }
 
 fn browser_owned_permission_evidence_dir(spec: &BrowserSpec) -> (PathBuf, PathBuf) {
@@ -3298,6 +3702,76 @@ fn desktop_window_crop(
         output_size.1,
         image::imageops::FilterType::Triangle,
     )
+}
+
+fn capture_desktop_window_crop(
+    driver: &mut McpDriver,
+    session: &str,
+    desktop_path: &Path,
+    bounds: (f64, f64, f64, f64),
+    output_size: (u32, u32),
+    context: &str,
+) -> image::RgbaImage {
+    let desktop = driver.call(
+        "get_desktop_state",
+        serde_json::json!({
+            "session": session,
+            "screenshot_out_file": desktop_path,
+        }),
+    );
+    assert!(!desktop.is_error(), "{context}: {}", desktop.raw);
+    desktop_window_crop(desktop_path, &desktop, bounds, output_size)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MacosPermissionPollOutcome {
+    ExpandQuietIndicator(Option<(f64, f64)>),
+    PromptVisible { refresh_desktop: bool },
+}
+
+fn classify_macos_permission_poll(
+    indicator: Option<(f64, f64)>,
+    window_changed_pixels: u64,
+    minimum_prompt_pixels: u64,
+    recaptured_window: bool,
+) -> MacosPermissionPollOutcome {
+    if window_changed_pixels < minimum_prompt_pixels {
+        MacosPermissionPollOutcome::ExpandQuietIndicator(indicator)
+    } else {
+        MacosPermissionPollOutcome::PromptVisible {
+            refresh_desktop: recaptured_window,
+        }
+    }
+}
+
+#[test]
+fn macos_permission_poll_refreshes_desktop_when_prompt_appears_after_recapture() {
+    assert_eq!(
+        classify_macos_permission_poll(Some((140.0, 100.0)), 1263, 1000, true),
+        MacosPermissionPollOutcome::PromptVisible {
+            refresh_desktop: true,
+        }
+    );
+    assert_eq!(
+        classify_macos_permission_poll(None, 1000, 1000, true),
+        MacosPermissionPollOutcome::PromptVisible {
+            refresh_desktop: true,
+        }
+    );
+    assert_eq!(
+        classify_macos_permission_poll(None, 1263, 1000, false),
+        MacosPermissionPollOutcome::PromptVisible {
+            refresh_desktop: false,
+        }
+    );
+    assert_eq!(
+        classify_macos_permission_poll(Some((140.0, 100.0)), 250, 1000, true),
+        MacosPermissionPollOutcome::ExpandQuietIndicator(Some((140.0, 100.0)))
+    );
+    assert_eq!(
+        classify_macos_permission_poll(None, 0, 1000, true),
+        MacosPermissionPollOutcome::ExpandQuietIndicator(None)
+    );
 }
 
 fn changed_pixel_count(before: &image::RgbaImage, after: &image::RgbaImage) -> u64 {
@@ -3463,6 +3937,40 @@ fn window_chrome_changed_pixel_center(
     })
 }
 
+const MINIMUM_DESKTOP_TO_WINDOW_RATIO: u64 = 2;
+
+fn permission_window_lags_desktop(
+    platform: &str,
+    window_pixels: u64,
+    desktop_pixels: u64,
+    minimum_prompt_pixels: u64,
+) -> bool {
+    desktop_pixels >= minimum_prompt_pixels
+        && match platform {
+            "linux" => {
+                window_pixels.saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO) < desktop_pixels
+            }
+            "macos" => window_pixels < minimum_prompt_pixels,
+            // On Windows a separate browser surface is expected.
+            _ => false,
+        }
+}
+
+#[test]
+fn permission_window_refresh_requires_a_visible_desktop_prompt() {
+    // A hosted Helium run caught an unchanged window just before the bubble appeared.
+    assert!(permission_window_lags_desktop("macos", 0, 19_529, 1_000));
+    assert!(!permission_window_lags_desktop("macos", 0, 999, 1_000));
+    assert!(!permission_window_lags_desktop(
+        "macos", 1_000, 19_529, 1_000
+    ));
+    assert!(permission_window_lags_desktop("linux", 1_000, 2_001, 1_000));
+    assert!(!permission_window_lags_desktop(
+        "linux", 1_000, 2_000, 1_000
+    ));
+    assert!(!permission_window_lags_desktop("windows", 0, 19_529, 1_000));
+}
+
 fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-browser-owned-permission",
@@ -3497,27 +4005,24 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                 "screenshot_out_file": window_before_path,
             }),
         );
-        if cfg!(target_os = "linux") {
-            assert!(
-                before.structured()["capture_coverage"]["browser_chrome"].is_null(),
-                "Linux window capture already includes the browser-owned prompt surface: {}",
-                before.raw
-            );
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                before.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "may_be_incomplete_in_window_scope",
-                "{}",
-                before.raw
-            );
-        } else {
-            assert_eq!(
-                before.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "not_observable_in_window_scope",
-                "{}",
-                before.raw
-            );
-        }
+        let assert_window_coverage = |window: &ToolResponse| {
+            let chrome = &window.structured()["capture_coverage"]["browser_chrome"];
+            if cfg!(target_os = "linux") {
+                assert!(
+                    chrome.is_null(),
+                    "Linux window capture already includes the browser-owned prompt surface: {}",
+                    window.raw
+                );
+            } else {
+                let expected = if cfg!(target_os = "macos") {
+                    "may_be_incomplete_in_window_scope"
+                } else {
+                    "not_observable_in_window_scope"
+                };
+                assert_eq!(chrome["status"], expected, "{}", window.raw);
+            }
+        };
+        assert_window_coverage(&before);
         if !cfg!(target_os = "linux") {
             assert_eq!(
                 before.structured()["capture_coverage"]["recovery"]["when"],
@@ -3574,36 +4079,16 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         );
         thread::sleep(Duration::from_millis(250));
 
-        let window = fixture.driver.call(
-            "get_window_state",
-            serde_json::json!({
-                "pid": fixture.pid as i64,
-                "window_id": fixture.window_id,
-                "session": after_window_session,
-                "screenshot_out_file": window_after_path,
-            }),
-        );
-        if cfg!(target_os = "linux") {
-            assert!(
-                window.structured()["capture_coverage"]["browser_chrome"].is_null(),
-                "Linux window capture already includes the browser-owned prompt surface: {}",
-                window.raw
-            );
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                window.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "may_be_incomplete_in_window_scope",
-                "{}",
-                window.raw
-            );
-        } else {
-            assert_eq!(
-                window.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "not_observable_in_window_scope",
-                "{}",
-                window.raw
-            );
-        }
+        let window_after_args = serde_json::json!({
+            "pid": fixture.pid as i64,
+            "window_id": fixture.window_id,
+            "session": after_window_session,
+            "screenshot_out_file": window_after_path,
+        });
+        let window = fixture
+            .driver
+            .call("get_window_state", window_after_args.clone());
+        assert_window_coverage(&window);
         assert!(
             !window
                 .raw
@@ -3612,7 +4097,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             "window contract leaked fixture prompt internals: {}",
             window.raw
         );
-        let mut desktop = fixture.driver.call(
+        let desktop = fixture.driver.call(
             "get_desktop_state",
             serde_json::json!({
                 "session": window_session,
@@ -3641,7 +4126,6 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         let minimum_prompt_pixels = (compared_pixels / 1_000).max(1_000);
         let initial_desktop_changed_pixels =
             changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let minimum_desktop_to_window_ratio = 2_u64;
         let mut quiet_prompt_expanded = false;
         let mut quiet_prompt_indicator = None;
 
@@ -3660,7 +4144,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         } else if cfg!(target_os = "windows")
             && (initial_desktop_changed_pixels < minimum_prompt_pixels
                 || changed_pixel_count(&window_before, &window_after)
-                    .saturating_mul(minimum_desktop_to_window_ratio)
+                    .saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO)
                     >= initial_desktop_changed_pixels)
         {
             let centers = quiet_permission_indicator_centers(
@@ -3684,6 +4168,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut indicator =
                 window_chrome_changed_pixel_center(&window_before, &window_after, bounds);
+            let mut recaptured_window = false;
             while indicator.is_none()
                 && changed_pixel_count(&window_before, &window_after) < minimum_prompt_pixels
                 && Instant::now() < deadline
@@ -3703,6 +4188,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                     "recapture while waiting for quiet permission indicator: {}",
                     recaptured.raw
                 );
+                recaptured_window = true;
                 window_after = load_capture(&window_after_path);
                 assert_eq!(
                     window_before.dimensions(),
@@ -3712,10 +4198,30 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                 indicator =
                     window_chrome_changed_pixel_center(&window_before, &window_after, bounds);
             }
-            if changed_pixel_count(&window_before, &window_after) < minimum_prompt_pixels {
-                Some(indicator)
-            } else {
-                None
+            match classify_macos_permission_poll(
+                indicator,
+                changed_pixel_count(&window_before, &window_after),
+                minimum_prompt_pixels,
+                recaptured_window,
+            ) {
+                MacosPermissionPollOutcome::ExpandQuietIndicator(indicator) => Some(indicator),
+                MacosPermissionPollOutcome::PromptVisible { refresh_desktop } => {
+                    if refresh_desktop {
+                        // The permission bubble appeared during the window
+                        // recapture loop, so refresh desktop-after.png and its
+                        // crop to match window-after.png instead of asserting
+                        // against the pre-prompt desktop capture.
+                        desktop_crop_after = capture_desktop_window_crop(
+                            &mut fixture.driver,
+                            &window_session,
+                            &desktop_after_path,
+                            bounds,
+                            output_size,
+                            "recapture desktop after permission prompt appeared",
+                        );
+                    }
+                    None
+                }
             }
         } else {
             None
@@ -3754,21 +4260,15 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                 "recapture expanded quiet permission window: {}",
                 recaptured_window.raw
             );
-            desktop = fixture.driver.call(
-                "get_desktop_state",
-                serde_json::json!({
-                    "session": window_session,
-                    "screenshot_out_file": desktop_after_path,
-                }),
-            );
-            assert!(
-                !desktop.is_error(),
-                "recapture expanded quiet permission desktop: {}",
-                desktop.raw
+            desktop_crop_after = capture_desktop_window_crop(
+                &mut fixture.driver,
+                &window_session,
+                &desktop_after_path,
+                bounds,
+                output_size,
+                "recapture expanded quiet permission desktop",
             );
             window_after = load_capture(&window_after_path);
-            desktop_crop_after =
-                desktop_window_crop(&desktop_after_path, &desktop, bounds, output_size);
             quiet_prompt_expanded = true;
         }
 
@@ -3780,9 +4280,28 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             .expect("write normalized desktop permission capture");
 
         let desktop_changed_pixels = changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let window_changed_pixels = changed_pixel_count(&window_before, &window_after);
+        let mut window_changed_pixels = changed_pixel_count(&window_before, &window_after);
+        // A browser can paint the bubble between the window and desktop captures.
+        // Once the desktop shows it, sample the same window once more against
+        // that fixed desktop. A persistent omission must still fail below.
+        if permission_window_lags_desktop(
+            std::env::consts::OS,
+            window_changed_pixels,
+            desktop_changed_pixels,
+            minimum_prompt_pixels,
+        ) {
+            let recaptured = fixture.driver.call("get_window_state", window_after_args);
+            assert!(
+                !recaptured.is_error(),
+                "recapture permission window after desktop: {}",
+                recaptured.raw
+            );
+            assert_window_coverage(&recaptured);
+            window_after = load_capture(&window_after_path);
+            window_changed_pixels = changed_pixel_count(&window_before, &window_after);
+        }
         let desktop_has_materially_more_prompt_pixels = window_changed_pixels
-            .saturating_mul(minimum_desktop_to_window_ratio)
+            .saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO)
             < desktop_changed_pixels;
         let metrics = serde_json::json!({
             "platform": std::env::consts::OS,
@@ -3801,7 +4320,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             "initial_desktop_changed_pixels": initial_desktop_changed_pixels,
             "desktop_changed_pixels": desktop_changed_pixels,
             "window_changed_pixels": window_changed_pixels,
-            "minimum_desktop_to_window_ratio": minimum_desktop_to_window_ratio,
+            "minimum_desktop_to_window_ratio": MINIMUM_DESKTOP_TO_WINDOW_RATIO,
             "quiet_prompt_expanded": quiet_prompt_expanded,
             "quiet_prompt_indicator": quiet_prompt_indicator.map(|(x, y)| {
                 serde_json::json!({"x": x, "y": y})
@@ -4175,7 +4694,7 @@ fn run_two_window_collision(spec: &BrowserSpec) {
     execute_case(
         refusal_case(
             &spec.name,
-            "same_bounds_binding_ambiguous",
+            "same_bounds_window_binding",
             RefusalCode::BrowserBindingAmbiguous,
         ),
         |evidence| {
@@ -4201,26 +4720,33 @@ fn run_two_window_collision(spec: &BrowserSpec) {
                     }),
                 );
                 assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
-                let refused = fixture.driver.call(
-                    "get_browser_state",
-                    serde_json::json!({
-                        "pid": fixture.pid as i64,
-                        "window_id": fixture.window_id,
-                        "session": session,
-                    }),
-                );
-                assert_eq!(
-                    refused.structured()["refusal"]["code"],
-                    "browser_binding_ambiguous",
-                    "{}",
-                    refused.raw
-                );
+                // Both windows share one title, matching bounds, and a single
+                // tab with no visible non-matching tab to prove a different
+                // active tab, so both the covered and front windows must refuse.
+                let mut last_refused = None;
+                for window_id in [fixture.window_id, second_window_id] {
+                    let refused = fixture.driver.call(
+                        "get_browser_state",
+                        serde_json::json!({
+                            "pid": fixture.pid as i64,
+                            "window_id": window_id,
+                            "session": session,
+                        }),
+                    );
+                    assert_eq!(
+                        refused.structured()["refusal"]["code"],
+                        "browser_binding_ambiguous",
+                        "window {window_id} must be refused as ambiguous: {}",
+                        refused.raw
+                    );
+                    last_refused = Some(refused);
+                }
                 wait_for_text(&fixture.server, "lbl-counter", "counter=0");
                 wait_for_text(&second_server, "lbl-counter", "counter=0");
                 Observation::refused(
                     RefusalCode::BrowserBindingAmbiguous,
                     vec![OracleKind::FixtureState],
-                    refused.text(),
+                    last_refused.expect("checked both windows").text(),
                     Evidence::default(),
                 )
             })
@@ -4277,6 +4803,7 @@ macro_rules! standalone_browser_test {
 }
 
 standalone_browser_test!(standalone_browser_roundtrip, run_roundtrip);
+standalone_browser_test!(standalone_browser_state_snapshot, run_browser_state);
 #[cfg(target_os = "macos")]
 standalone_browser_test!(
     standalone_browser_native_omnibox_select_all,

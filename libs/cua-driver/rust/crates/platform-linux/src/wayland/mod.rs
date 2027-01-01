@@ -3,7 +3,7 @@
 
 //! Native-Wayland backend.
 //!
-//! Used when the experimental backend is enabled under a Wayland compositor.
+//! Used when the native backend is on under a Wayland compositor.
 //! Enumerates toplevels via `zwlr_foreign_toplevel_manager_v1` or the generic
 //! staging `ext_foreign_toplevel_list_v1`, captures per-output screenshots via
 //! `zwlr_screencopy_manager_v1` + `wl_shm` (native — `grim` remains a
@@ -53,7 +53,9 @@ mod libei_input;
 pub(crate) mod libpipewire;
 pub(crate) mod logical_layout;
 pub mod niri;
-pub mod overlay;
+pub(crate) mod overlay;
+#[cfg(feature = "portal-capture")]
+mod pipewire_abi;
 mod pointer;
 pub(crate) mod portal;
 #[cfg(feature = "portal-capture")]
@@ -62,8 +64,12 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
+pub(crate) mod seat_input;
+pub(crate) mod shell_cursor;
 pub mod shell_helper;
 mod shm;
+#[cfg(feature = "portal-capture")]
+pub(crate) mod spa_pod;
 pub mod sway_ipc;
 mod text_keys;
 pub mod umbriel_ipc;
@@ -93,7 +99,10 @@ pub use keyboard_route::{
 };
 pub use layout::DesktopInputSpace;
 pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
-pub use pointer::{click_focused, drag, last_synth_cursor_pos, scroll, scroll_at};
+#[cfg(test)]
+pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
+pub(crate) use pointer::{click_focused, element_pointer_gap, PointerButton};
+pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
 pub(crate) use windows::{
     focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
@@ -106,16 +115,15 @@ pub use windows::{
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
-/// True when this is an opted-in Wayland desktop session
+/// True when this session takes the native Wayland backend
 /// ([`crate::desktop::Desktop::Wayland`]).
 ///
 /// The Wayland backend covers toplevel enumeration, per-output capture
 /// (native screencopy + a `grim` fallback), and virtual-pointer /
-/// virtual-keyboard input via the wlroots protocols. Per-window image
-/// capture still depends on the staging `ext-image-copy-capture-v1`
-/// protocol, so the backend stays OFF by default and a pure-Wayland
-/// session is reported as unsupported unless the user explicitly sets
-/// `CUA_DRIVER_RS_ENABLE_WAYLAND=1`.
+/// virtual-keyboard input via the wlroots protocols, with an adapter for each
+/// compositor it is verified on: Hyprland, GNOME, KDE, Sway, niri and the Cua
+/// compositors. It is on by default there and off on any other compositor;
+/// `CUA_DRIVER_RS_ENABLE_WAYLAND` overrides that either way.
 ///
 /// GNOME and KDE export `DISPLAY` for XWayland even when the target and the
 /// desktop are native Wayland, so `DISPLAY` never disables Wayland. Input
@@ -131,7 +139,7 @@ pub fn is_wayland() -> bool {
 /// Reason string when X11 input injection cannot possibly work, so callers
 /// **fail loudly** instead of falling through to an X11 path that no-ops yet
 /// reports success. Triggers only on a *pure* Wayland session — `WAYLAND_DISPLAY`
-/// set, no X11 `DISPLAY` — with the native-Wayland backend NOT opted in (so
+/// set, no X11 `DISPLAY` — with the native-Wayland backend off (so
 /// [`is_wayland`] is false and the X11 path would be chosen). XWayland sessions
 /// (where `DISPLAY` is set) and X11 sessions return `None` and proceed normally.
 /// See #1921.
@@ -143,9 +151,8 @@ pub fn wayland_input_unavailable_reason() -> Option<String> {
     {
         Some(format!(
             "input cannot be delivered: pure Wayland session (no X11 DISPLAY) and \
-             the native-Wayland input backend is not enabled. Set {}=1 to enable \
-             the Wayland backend (wlroots compositors: sway, labwc, hyprland), or \
-             run the target under XWayland so an X11 DISPLAY is available.",
+             the native Wayland backend is off. Set {}=1 to turn it on, or run the \
+             target under XWayland so an X11 DISPLAY is available.",
             ENABLE_WAYLAND_ENV
         ))
     } else {
@@ -167,12 +174,6 @@ fn wl_sockets(dir: &str) -> std::collections::HashSet<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|name| is_wayland_socket_name(name))
         .collect()
-}
-
-/// `command` cut off from this process's standard streams.
-fn silent(command: &mut std::process::Command) -> &mut std::process::Command {
-    let null = std::process::Stdio::null;
-    command.stdin(null()).stdout(null()).stderr(null())
 }
 
 /// The base directory `variable` names, else `default` in the home directory.
@@ -209,7 +210,7 @@ pub fn ensure_nested_session() {
             .env("WLR_HEADLESS_OUTPUTS", "1")
             .env_remove("WAYLAND_DISPLAY") // headless: do not nest into the host compositor
             .env_remove("DISPLAY");
-        match silent(&mut command).spawn() {
+        match crate::child_stdio::silent(&mut command).spawn() {
             Ok(child) => {
                 std::mem::forget(child); // keep the compositor alive for our lifetime
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -236,4 +237,50 @@ pub fn ensure_nested_session() {
             Err(e) => tracing::error!("cua nested compositor '{comp}' spawn failed: {e}"),
         }
     });
+}
+
+/// Retain a real in-flight operation for the worker cancellation tests.
+#[cfg(test)]
+async fn admitted_worker() -> (
+    cua_driver_core::wire::Wire,
+    String,
+    cua_driver_core::session::WorkerLease,
+) {
+    use cua_driver_core::{
+        protocol::ToolResult,
+        session,
+        wire::{ToolDef, Wire},
+    };
+    let mut wire = Wire::new();
+    wire.narrow(&cua_driver_core::Restrictions::parse("allow: [worker]").unwrap());
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let send = std::sync::Mutex::new(Some(send));
+    wire.register_call_handler(
+        ToolDef {
+            name: "worker".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type":"object"}),
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        move |call, _, _| {
+            let id = call.session().unwrap();
+            let lease = session::retain_worker(id, id).unwrap();
+            send.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(lease)
+                .ok()
+                .unwrap();
+            async { ToolResult::text("ok") }
+        },
+    );
+    let _ = wire
+        .invoke("worker", serde_json::json!({"session":"test-worker"}))
+        .await;
+    let id = wire.runtime_session_key("test-worker");
+    (wire, id, recv.await.unwrap())
 }

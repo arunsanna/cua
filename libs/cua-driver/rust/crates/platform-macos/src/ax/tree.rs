@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! AX tree walker: produces the treeMarkdown string and element cache.
+//! AX tree walker: produces the rows and the element cache.
 //!
 //! Format (matching libs/cua-driver exactly):
 //!   `INDENT- [N] AXRole "Title" [value="..." actions=[...]]`
@@ -15,10 +15,9 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{
-    copy_rows_within, copy_string_attrs, copy_string_attrs_within, NodeAttr, NodeAttributes,
-};
+use super::batch::{copy_string_attrs_within, NodeAttr, NodeAttributes};
 use super::bindings::*;
+use super::enablement::ChromiumEnablement;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
@@ -28,8 +27,9 @@ use super::responsiveness::{
 };
 use super::web_area::WebAreaWatch;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
+use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, SiblingShares, Walk};
-use cua_driver_core::accessibility::{Frame, Node};
+use cua_driver_core::accessibility::{Frame, Node, RowNote, TreeText};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
 use cua_driver_core::window_inspection::WebAreaObservation;
 use std::collections::HashMap;
@@ -88,8 +88,7 @@ pub struct AXNode {
     pub custom_actions: Vec<super::actions::CustomAction>,
     /// The control itself; `None` only in tests.
     pub element: Option<Ax>,
-    /// Depth in the rendered markdown tree (matches the indent level used in
-    /// `tree_markdown`). Unnamed AXScrollArea/AXGroup layout wrappers collapse
+    /// Depth in the rendered tree (matches the indent level used in its text). Unnamed AXScrollArea/AXGroup layout wrappers collapse
     /// so children share the parent's depth; named ones, and unnamed ones
     /// with a custom action, keep their own row.
     pub depth: usize,
@@ -101,7 +100,7 @@ pub struct AXNode {
     pub frame: Option<[f64; 4]>,
     /// AXValue coerced to a string for ALL CF types (CFNumber → "8",
     /// CFBoolean → "1"/"0", CFString as-is). Kept separate from `value`
-    /// (string-only) so tree_markdown and the has_content gate — both of
+    /// (string-only) so the tree text and the has_content gate — both of
     /// which read `value` — stay byte-identical; only the structured
     /// `elements` array consumes this.
     pub value_state: Option<String>,
@@ -184,37 +183,34 @@ fn read_identity_attrs(
     }
 }
 
+/// Keep the string owned by the AX read when it already has its final form.
+pub(super) fn normalized_label(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let text = value.trim();
+    if text.is_empty() {
+        None
+    } else if text.len() == value.len() {
+        Some(value)
+    } else {
+        Some(text.to_owned())
+    }
+}
+
 /// AXTitle, or, for a control with neither AXTitle nor AXDescription, the
 /// text of its AXTitleUIElement. A SwiftUI grouped `Form` names its toggles
 /// only through that separate label (#6697), and VoiceOver reads it the same
 /// way. Following it costs round trips only for unnamed controls.
-pub(crate) fn title_or_title_element(
-    title: Option<&str>,
+pub(super) fn title_or_title_element(
+    title: Option<String>,
     description: Option<&str>,
     title_element_text: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    let named = |text: Option<&str>| text.is_some_and(|t| !t.trim().is_empty());
-    if named(title) || named(description) {
-        return title.map(str::to_owned);
+    if title.as_ref().is_some_and(|s| !s.trim().is_empty())
+        || description.is_some_and(|s| !s.trim().is_empty())
+    {
+        return title;
     }
-    title_element_text()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
-}
-
-/// A label's AXValue (static text) or AXTitle.
-pub(crate) unsafe fn title_element_text(label: Ax, timeout_seconds: f32) -> Option<String> {
-    label.set_timeout(timeout_seconds);
-    let [value, title] = copy_string_attrs(*label, ["AXValue", "AXTitle"]);
-    value.filter(|v| !v.trim().is_empty()).or(title)
-}
-
-unsafe fn title_element_text_within(
-    label: Ax,
-    deadline: Option<Instant>,
-) -> (Option<String>, Option<AxIpcStop>) {
-    let ([value, title], stop) = copy_string_attrs_within(*label, ["AXValue", "AXTitle"], deadline);
-    (value.filter(|v| !v.trim().is_empty()).or(title), stop)
+    normalized_label(title_element_text())
 }
 
 fn role_supports_value_addressing(role: &str) -> bool {
@@ -294,6 +290,8 @@ impl AXNode {
             in_web_content: self.in_web_content,
             automation_id: self.identifier.as_deref(),
             enabled: self.enabled,
+            name: self.title.as_deref(),
+            native_help: self.help.as_deref(),
             value: self.value.as_deref(),
             description: self.description.as_deref(),
             placeholder: shown_placeholder(self),
@@ -332,6 +330,7 @@ impl AXNode {
             label,
             title: text(&self.title),
             description: text(&self.description),
+            help: text(&self.help),
             placeholder: text(&self.placeholder),
             subrole: text(&self.subrole),
             value: self.value_state.as_deref().or(value),
@@ -346,7 +345,7 @@ impl AXNode {
 }
 
 pub struct TreeWalkResult {
-    pub tree_markdown: String,
+    pub text: TreeText,
     pub nodes: Vec<AXNode>,
     /// True when the walk was cut short by its node or time budget.
     pub truncated: bool,
@@ -382,7 +381,7 @@ impl TreeWalkResult {
         launch_wait_ms: u64,
     ) -> Self {
         Self {
-            tree_markdown: walk.note().unwrap_or_default(),
+            text: TreeText::default(),
             nodes: Vec::new(),
             truncated: walk.truncated(),
             walk,
@@ -446,8 +445,8 @@ pub fn walk_tree(pid: i32, window_id: Option<u32>, query: Option<&str>) -> TreeW
 /// Walk the AX tree with caller-supplied caps. See [`walk_tree`] for the
 /// common case (defaults apply). `max_elements`/`max_depth` clamp the
 /// rendered tree breadth-wise (DFS truncated when the element counter hits
-/// the cap) and depth-wise (nodes whose markdown indent would exceed the cap
-/// are omitted). Markdown and the `nodes` vec are truncated identically.
+/// the cap) and depth-wise (nodes whose indent would exceed the cap
+/// are omitted). The text and the `nodes` vec are truncated identically.
 ///
 /// These caps protect against Electron / Obsidian / large web apps
 /// that produce 10k+ element trees and blow context windows.
@@ -458,18 +457,23 @@ pub fn walk_tree_bounded(
     max_elements: usize,
     max_depth: usize,
 ) -> TreeWalkResult {
-    walk_tree_budgeted(
+    let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
+    walk_tree_reaching(
         pid,
-        window_id,
+        window,
         query,
         max_depth,
         WalkBudget::nodes_only(max_elements),
+        true,
+        WalkPacing::Interactive,
     )
 }
 
-/// [`walk_tree_bounded`] under a caller's [`WalkBudget`]: the walk also stops
-/// when the budget's `timeout_ms` runs out, returning the partial tree. Each
-/// AX call is bounded by the per-element messaging timeout, so the walk
+/// [`walk_tree_bounded`] under a caller's [`WalkBudget`], as a snapshot: the
+/// whole call, setup included, stops when the budget's `timeout_ms` runs out
+/// and returns the partial tree. It never waits for a cold Chromium page tree
+/// and never grants itself a second budget (see [`WalkPacing::Snapshot`]).
+/// Each AX call is bounded by the per-element messaging timeout, so the walk
 /// overruns the deadline by at most one attribute read.
 pub fn walk_tree_budgeted(
     pid: i32,
@@ -479,7 +483,59 @@ pub fn walk_tree_budgeted(
     budget: WalkBudget,
 ) -> TreeWalkResult {
     let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
-    walk_tree_reaching(pid, window, query, max_depth, budget, true)
+    walk_tree_reaching(
+        pid,
+        window,
+        query,
+        max_depth,
+        budget,
+        true,
+        WalkPacing::Snapshot,
+    )
+}
+
+/// Whether a timed walk may run past its own `timeout_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkPacing {
+    /// An agent's read (`get_window_state`). A freshly opted-in Chromium
+    /// process gets its full [`super::enablement::WEB_CONTENT_WAIT`] to build
+    /// its page tree, and that wait or a launching app grants the walk a
+    /// fresh `timeout_ms`. The caller's backstop allows for both.
+    Interactive,
+    /// A snapshot under a hard deadline: the application state a trajectory
+    /// recorder captures around each turn, whose backstop is only
+    /// `timeout_ms` plus a short grace. Everything, setup included, ends at
+    /// `timeout_ms` after the walk starts. The Chromium opt-in is sent and
+    /// the page tree probed once without waiting, so a cold browser's next
+    /// interactive read still waits its full window for the page.
+    Snapshot,
+}
+
+impl WalkPacing {
+    fn web_content_wait(self) -> super::enablement::WebContentWaitBudget {
+        match self {
+            Self::Interactive => super::enablement::WebContentWaitBudget::FullWindow,
+            Self::Snapshot => super::enablement::WebContentWaitBudget::Snapshot,
+        }
+    }
+
+    /// The end no part of a walk starting with `setup_deadline` may pass:
+    /// that first deadline for a snapshot, none for an interactive read.
+    fn hard_deadline(self, setup_deadline: Option<Instant>) -> Option<Instant> {
+        match self {
+            Self::Interactive => None,
+            Self::Snapshot => setup_deadline,
+        }
+    }
+}
+
+/// `deadline`, but never later than `hard`.
+fn within_hard_deadline(deadline: Option<Instant>, hard: Option<Instant>) -> Option<Instant> {
+    match (deadline, hard) {
+        (Some(deadline), Some(hard)) => Some(deadline.min(hard)),
+        (deadline, None) => deadline,
+        (None, hard) => hard,
+    }
 }
 
 /// [`walk_tree_budgeted`] for a resolved window. `every_row` lists every row
@@ -493,6 +549,7 @@ pub(crate) fn walk_tree_reaching(
     max_depth: usize,
     mut budget: WalkBudget,
     every_row: bool,
+    pacing: WalkPacing,
 ) -> TreeWalkResult {
     let (window_id, mut first_owner) = window.unzip();
     super::responsiveness::install_default_messaging_timeout();
@@ -516,15 +573,20 @@ pub(crate) fn walk_tree_reaching(
 
         // Bound setup and the walk to a single wall-clock budget once the app
         // is past launch so sequential AX IPCs cannot stack past `timeout_ms`.
-        // Launch-wait keeps its own `LaunchWait(timeout_ms)` ceiling, so total
-        // elapsed time stays within `2 * timeout_ms` plus at most one clamped
-        // IPC slice.
-        // An app that stopped answering gets one retry with a deadline of its
-        // own, which keeps to the same ceiling plus the pause.
+        // Launch-wait and a one-time Chromium web-content enablement wait each
+        // grant a fresh `timeout_ms` for reading and walking, capped so total
+        // elapsed time stays within `2 * timeout_ms` (plus `WEB_CONTENT_WAIT`
+        // when the Chromium enablement waits for the page tree) plus at most
+        // one clamped IPC slice. An app that stopped answering gets one retry
+        // with a deadline of its own, within the same ceiling plus the pause.
+        // A snapshot grants nothing past its first deadline: every refresh
+        // below is clamped to `hard_deadline`.
         let mut setup_deadline = time_limit.map(|limit| Instant::now() + limit);
-        let mut launch_wait = LaunchWait::new(time_limit);
+        let hard_deadline = pacing.hard_deadline(setup_deadline);
+        let mut launch_wait = LaunchWait::capped(time_limit, hard_deadline);
         let launch_wait_started = Instant::now();
         let mut waited_for_launch = false;
+        let mut waited_for_enablement = false;
         let waited_ms = |waited: bool| {
             if waited {
                 launch_wait_started.elapsed().as_millis() as u64
@@ -587,13 +649,33 @@ pub(crate) fn walk_tree_reaching(
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it (#1616). `ensure_chromium_ax_enabled_within` checks
             // `is_chromium_family` before sending `AXManualAccessibility`, so
-            // native and WebKit apps pay zero AX IPCs. On a timeout or
-            // unresponsive Chromium app, short-circuit instead of cascading
-            // into `copy_top_level`.
-            if let Some(stop) =
-                super::enablement::ensure_chromium_ax_enabled_within(pid, *app, setup_deadline)
-            {
-                match finish_setup_stop(
+            // native and WebKit apps pay zero AX IPCs. On a fail-closed
+            // `AxIpcStop`, short-circuit instead of cascading into
+            // `copy_top_level`. When the optional web-content wait ran
+            // (including when it hit its deadline), refresh `setup_deadline`
+            // once so `copy_top_level`, window scoping, and the tree walk still
+            // get a full clamped `timeout_ms` budget. The opt-in and the
+            // non-blocking check stay within `setup_deadline`; only the
+            // page-tree wait keeps its full `WEB_CONTENT_WAIT` window, since
+            // bounding it by a short `timeout_ms` left cold browsers with
+            // browser chrome only. A snapshot does not wait at all.
+            let enablement = super::enablement::ensure_chromium_ax_enabled_within(
+                pid,
+                *app,
+                setup_deadline,
+                pacing.web_content_wait(),
+            );
+            match deadline_after_enablement(
+                enablement,
+                setup_deadline,
+                time_limit,
+                &mut waited_for_enablement,
+                Instant::now(),
+            ) {
+                Ok(next_deadline) => {
+                    setup_deadline = within_hard_deadline(next_deadline, hard_deadline)
+                }
+                Err(stop) => match finish_setup_stop(
                     pid,
                     window_id,
                     stop,
@@ -619,7 +701,7 @@ pub(crate) fn walk_tree_reaching(
                             waited_ms(waited_for_launch),
                         );
                     }
-                }
+                },
             }
 
             let top_read = copy_top_level(*app, pid, window_id, setup_deadline);
@@ -739,13 +821,20 @@ pub(crate) fn walk_tree_reaching(
         };
         launch_wait_ms = waited_ms(waited_for_launch);
         // If we actually waited for a launching app, grant the walk its own
-        // `timeout_ms` (total stays within `2 * timeout_ms`). Otherwise setup
-        // and the walk share the single `setup_deadline`.
-        let walk_deadline = if waited_for_launch {
-            time_limit.map(|limit| Instant::now() + limit)
-        } else {
-            setup_deadline
-        };
+        // `timeout_ms` (capped at `2 * timeout_ms` overall when Chromium
+        // enablement also refreshed `setup_deadline`). Otherwise the walk
+        // shares `setup_deadline` (already refreshed once if enablement waited).
+        let walk_deadline = within_hard_deadline(
+            walk_deadline_for(
+                setup_deadline,
+                time_limit,
+                launch_wait_started,
+                waited_for_launch,
+                waited_for_enablement,
+                Instant::now(),
+            ),
+            hard_deadline,
+        );
 
         // A hidden or covered Chromium window holds back the page changes of
         // the last action until it is asked something; ask first so the walk
@@ -778,6 +867,7 @@ pub(crate) fn walk_tree_reaching(
         }
 
         tree = Walk::new(&mut budget, max_depth).prune_echoes();
+        let mut labels = WalkLabels::default();
         let shares = SiblingShares::reserve(tree.budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
             tree.budget.release(shares.of(position));
@@ -789,6 +879,7 @@ pub(crate) fn walk_tree_reaching(
                 false,
                 false,
                 &mut tree,
+                &mut labels,
                 every_row,
                 walk_deadline,
                 &mut rows_out_of_view,
@@ -797,20 +888,11 @@ pub(crate) fn walk_tree_reaching(
         }
     }
 
-    let mut tree_markdown = tree.render(query);
+    let text = tree.text(query).out_of_view(rows_out_of_view);
     let walk = tree.budget.outcome();
 
-    if let Some(note) = walk.note() {
-        tree_markdown.push('\n');
-        tree_markdown.push_str(&note);
-    }
-    if rows_out_of_view > 0 {
-        tree_markdown.push('\n');
-        tree_markdown.push_str(&rows_out_of_view_note(rows_out_of_view));
-    }
-
     TreeWalkResult {
-        tree_markdown,
+        text,
         nodes: tree.nodes,
         truncated: walk.truncated(),
         walk,
@@ -819,6 +901,59 @@ pub(crate) fn walk_tree_reaching(
         web_areas,
         launch_wait_ms,
     }
+}
+
+/// Advance the setup deadline after
+/// [`super::enablement::ensure_chromium_ax_enabled_within`] finishes.
+///
+/// When enablement actually waited for Chromium's optional web-content tree
+/// (including when that wait hit its deadline), grant a fresh `time_limit`
+/// once so `copy_top_level`, window scoping, and the tree walk still have a
+/// full clamped budget to read native controls (matching `waited_for_launch`).
+/// Immediate returns keep sharing `setup_deadline`; fail-closed stops return
+/// `Err(stop)`.
+fn deadline_after_enablement(
+    outcome: ChromiumEnablement,
+    setup_deadline: Option<Instant>,
+    time_limit: Option<std::time::Duration>,
+    waited_for_enablement: &mut bool,
+    now: Instant,
+) -> Result<Option<Instant>, AxIpcStop> {
+    match outcome {
+        ChromiumEnablement::Stopped(stop) => Err(stop),
+        ChromiumEnablement::Immediate => Ok(setup_deadline),
+        ChromiumEnablement::Waited | ChromiumEnablement::WebContentTimedOut => {
+            if !*waited_for_enablement {
+                *waited_for_enablement = true;
+                Ok(time_limit.map(|limit| now + limit))
+            } else {
+                Ok(setup_deadline)
+            }
+        }
+    }
+}
+
+/// Compute the tree-walk deadline once setup resolves the top-level roots.
+fn walk_deadline_for(
+    setup_deadline: Option<Instant>,
+    time_limit: Option<std::time::Duration>,
+    started: Instant,
+    waited_for_launch: bool,
+    waited_for_enablement: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if !waited_for_launch {
+        return setup_deadline;
+    }
+    let limit = time_limit?;
+    let fresh = now + limit;
+    if !waited_for_enablement {
+        return Some(fresh);
+    }
+    let capped = started
+        .checked_add(limit.saturating_mul(2))
+        .map_or(fresh, |cap| fresh.min(cap));
+    Some(setup_deadline.map_or(capped, |sd| capped.max(sd)))
 }
 
 /// The application's top-level AX children: `AXChildren` ∪ `AXWindows`.
@@ -882,8 +1017,8 @@ fn resolve_cached_window_id<K: Eq + std::hash::Hash>(
 
 /// Decide whether a setup-phase [`AxIpcStop`] returns immediately or retries:
 /// while the app is still launching, or once after a finished app stopped
-/// answering, which starts `setup_deadline` afresh because the stalled attempt
-/// spent it. Returns `Some(pause)` only when a retry is permitted.
+/// answering, which starts `setup_deadline` afresh. Returns `Some(pause)` only
+/// when a retry is permitted.
 #[allow(clippy::too_many_arguments)]
 fn finish_setup_stop(
     pid: i32,
@@ -924,12 +1059,13 @@ fn finish_setup_stop(
             None
         }
         LaunchStep::Proceed => {
-            let now = Instant::now();
-            let Some(pause) = launch_wait.unresponsive_pause(attempt_started, now) else {
+            let Some((pause, deadline)) =
+                launch_wait.unresponsive_retry(attempt_started, Instant::now())
+            else {
                 budget.stop_for_app_unresponsive();
                 return None;
             };
-            *setup_deadline = budget.time_limit().map(|limit| now + pause + limit);
+            *setup_deadline = Some(deadline);
             Some(pause)
         }
     }
@@ -1342,32 +1478,23 @@ fn has_rows(role: &str) -> bool {
     matches!(role, "AXTable" | "AXList" | "AXOutline")
 }
 
-fn rows_out_of_view_note(count: usize) -> String {
-    format!(
-        "{count} row(s) scrolled out of view are not listed. Pass query to search every row, \
-         full_output:true to list them all, or scroll."
-    )
-}
-
 /// Sequence the three phases of one node visit under a single `deadline`.
-/// If `deadline` expires after `read_attrs`, `read_row` (secondary IPCs such
+/// If `deadline` expires after `read_attrs`, `read_and_emit_row` (secondary IPCs such
 /// as `copy_action_names_checked`) and `read_children` are skipped. If it
-/// expires after `emit_row`, the emitted node stays in the partial tree and
+/// expires after the row is emitted, the node stays in the partial tree and
 /// `read_children` is skipped.
-fn run_node_phases<A, R, C>(
+fn run_node_phases<A, C>(
     deadline: Option<Instant>,
     mut now: impl FnMut() -> Instant,
     read_attrs: impl FnOnce(f32) -> Result<A, AxIpcStop>,
-    read_row: impl FnOnce(&A) -> Result<R, AxIpcStop>,
-    emit_row: impl FnOnce(&A, R) -> Result<bool, AxIpcStop>,
+    read_and_emit_row: impl FnOnce(&A) -> Result<bool, AxIpcStop>,
     read_children: impl FnOnce(A) -> Result<C, AxIpcStop>,
 ) -> Result<Option<C>, AxIpcStop> {
     let attrs = run_deadline_step(deadline, now(), AX_MESSAGING_TIMEOUT_SECONDS, read_attrs)?;
     if deadline.is_some_and(|d| now() >= d) {
         return Err(AxIpcStop::Timeout);
     }
-    let row = read_row(&attrs)?;
-    let reads_children = emit_row(&attrs, row)?;
+    let reads_children = read_and_emit_row(&attrs)?;
     if !reads_children {
         return Ok(None);
     }
@@ -1397,6 +1524,30 @@ fn enter_walk_node<N>(
     tree.enter(depth, walk_depth)
 }
 
+/// An AXTitleUIElement often points back to static text already visited in
+/// this snapshot. Its nonempty string AXValue wins over AXTitle. Index those
+/// rows lazily, once, only if a control actually needs a separate label.
+/// No derived titles, control state, or readings from previous walks qualify.
+#[derive(Default)]
+struct WalkLabels {
+    scanned: usize,
+    rows: HashMap<Ax, usize>,
+}
+
+impl WalkLabels {
+    fn value(&mut self, nodes: &[AXNode], label: &Ax) -> Option<String> {
+        for (index, node) in nodes.iter().enumerate().skip(self.scanned) {
+            if node.role == "AXStaticText" {
+                if let Some(element) = &node.element {
+                    self.rows.insert(element.clone(), index);
+                }
+            }
+        }
+        self.scanned = nodes.len();
+        nodes[*self.rows.get(label)?].value.clone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: &Ax,
@@ -1406,6 +1557,7 @@ unsafe fn walk_element(
     in_native_menu: bool,
     in_web_content: bool,
     tree: &mut Walk<'_, AXNode>,
+    labels: &mut WalkLabels,
     every_row: bool,
     walk_deadline: Option<Instant>,
     rows_out_of_view: &mut usize,
@@ -1415,8 +1567,7 @@ unsafe fn walk_element(
         return;
     }
 
-    let next_index = tree.indexed;
-    let mut role = String::new();
+    let mut next_walk_depth = walk_depth;
     let mut next_in_web_content = in_web_content;
     let mut next_in_native_menu = in_native_menu;
     let mut next_parent = parent_index;
@@ -1427,61 +1578,40 @@ unsafe fn walk_element(
         walk_deadline,
         Instant::now,
         |applied| {
-            element.set_timeout(applied);
-            // Under a native menu subtree the children are deferred until
-            // `may_read_children` decides the menu is open.
-            let started = Instant::now();
+            // A native menu's children stay deferred until it is known open.
             let attrs = NodeAttributes::read_within(
-                **element,
+                element,
                 children_read_for(in_native_menu),
                 walk_deadline,
+                applied,
             );
-            if let Some(error) = attrs.unanswered_error() {
-                if let Some(stop) = classify_ipc_error(
-                    error,
-                    started.elapsed(),
-                    applied,
-                    walk_deadline,
-                    Instant::now(),
-                ) {
-                    return Err(stop);
-                }
-            }
             let read_role = attrs
                 .string(NodeAttr::Role)
                 .unwrap_or_else(|| "AXUnknown".into());
-            // A Single fallback whose circuit breaker tripped means the app
-            // stopped answering individual attribute reads (or the deadline
-            // expired). Stop the walk immediately.
+            // A stalled batch or single-attribute fallback ends the walk.
             if let Some(stop) = attrs.ipc_stop() {
                 return Err(stop);
             }
             Ok((attrs, read_role))
         },
         |(attrs, read_role)| {
-            // Compute in_web_content BEFORE the menu-read decision: ARIA
-            // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
-            // so its children must always be read inside web content.
+            // An ARIA menu item also reports AXMenuItem. Only native menus
+            // defer child reads until the menu is known to be open.
             let web = in_web_content || is_web_content_role(read_role);
-            let mut ipc_stop = None;
             let node = read_row(
-                element,
                 attrs,
                 read_role,
                 depth,
                 parent_index,
                 web,
-                next_index,
-                walk_deadline,
-                &mut ipc_stop,
+                tree.indexed,
+                |label| labels.value(&tree.nodes, label),
             );
-            if let Some(stop) = ipc_stop.or_else(|| attrs.ipc_stop()) {
+            if let Some(stop) = attrs.ipc_stop() {
                 return Err(stop);
             }
-            Ok((node, web))
-        },
-        |(attrs, read_role), (node, web)| {
-            role = read_role.clone();
+
+            next_walk_depth = child_walk_depth(read_role, walk_depth);
             next_in_web_content = web;
             // Sticky: once inside a native menu subtree (outside web content),
             // all descendants use Deferred so intermediate wrappers (AXGroup,
@@ -1512,51 +1642,47 @@ unsafe fn walk_element(
             if let Some(node) = node {
                 next_parent = node.element_index.or(parent_index);
                 child_depth += 1;
-                let mut line = format_node_line(&node);
-                if read_role == "AXMenuBar" {
-                    line.push(' ');
-                    line.push_str(COLLAPSED_MENU_NOTE);
-                }
+                let menu_bar = [RowNote::ClosedMenus];
+                let row = Node {
+                    notes: if read_role == "AXMenuBar" {
+                        &menu_bar
+                    } else {
+                        &[]
+                    },
+                    ..node.text_row()
+                };
+                let row = row.text(Platform::Macos);
                 let index = node.element_index;
-                tree.push(node, depth, index, Some(line));
+                tree.push(node, depth, index, Some(row));
             } else if !is_layout_container(read_role) {
                 child_depth += 1;
             }
             Ok(reads_children)
         },
-        |(attrs, _)| {
-            let (children, children_stop) = attrs.children_of_within(**element, walk_deadline);
-            if let Some(stop) = children_stop {
-                return Err(stop);
+        |(attrs, role)| {
+            let children = attrs.children_of()?;
+            // Web rows are all laid out. Only a native container's visible
+            // rows can leave anything out of the walk.
+            if !every_row && !in_web_content && has_rows(&role) && !children.is_empty() {
+                if let Some((rows, visible)) = attrs.rows()? {
+                    let (children, left_out) = children_in_view(children, rows, &visible);
+                    *rows_out_of_view += left_out;
+                    return Ok(children);
+                }
             }
             Ok(children)
         },
     );
 
-    let mut children = match phase_result {
+    let children = match phase_result {
         Ok(Some(children)) => children,
-        Ok(None) => Vec::new(),
+        Ok(None) => return,
         Err(stop) => {
             record_ipc_stop(tree.budget, stop);
             tree.mark_incomplete();
             return;
         }
     };
-    // A web table's rows are all laid out, and its "visible" ones are all of
-    // them, so only native containers are worth asking.
-    if !every_row && !next_in_web_content && has_rows(&role) && !children.is_empty() {
-        let (rows_result, rows_stop) = copy_rows_within(**element, walk_deadline);
-        if let Some(stop) = rows_stop {
-            record_ipc_stop(tree.budget, stop);
-            tree.mark_incomplete();
-            return;
-        }
-        if let Some((rows, visible)) = rows_result {
-            let left_out;
-            (children, left_out) = children_in_view(children, rows, &visible);
-            *rows_out_of_view += left_out;
-        }
-    }
     drop(timeout_reset);
     // Only the outermost web-document root is observed; an iframe's document
     // is part of its subtree.
@@ -1568,11 +1694,12 @@ unsafe fn walk_element(
         walk_element(
             &child,
             child_depth,
-            child_walk_depth(&role, walk_depth),
+            next_walk_depth,
             next_parent,
             next_in_native_menu,
             next_in_web_content,
             tree,
+            labels,
             every_row,
             walk_deadline,
             rows_out_of_view,
@@ -1580,90 +1707,44 @@ unsafe fn walk_element(
         );
     }
     if let Some(watch) = watch {
-        let children_walk_depth = child_walk_depth(&role, walk_depth);
-        let seen = watch.finish(
+        web_areas.push(watch.finish(
             tree.nodes.len(),
             &mut tree.complete,
-            children_walk_depth,
+            next_walk_depth,
             tree.max_depth,
-        );
-        web_areas.push(seen);
+        ));
     }
 }
 
-/// Decide whether this element has its own row. Child admission and
-/// sibling budgets are the same for kept rows and collapsed wrappers.
-#[allow(clippy::too_many_arguments)]
-unsafe fn read_row(
-    element: &Ax,
-    attrs: &NodeAttributes,
+struct RowActions {
+    advertised: super::actions::ElementActions,
+    actions_confirmed_empty: bool,
+    value_settable: bool,
+}
+
+/// The title and description have already been trimmed and empty strings removed.
+fn read_row_actions(
     role: &str,
-    depth: usize,
-    parent_index: Option<usize>,
-    in_web_content: bool,
-    next_index: usize,
-    walk_deadline: Option<Instant>,
-    ipc_stop: &mut Option<AxIpcStop>,
-) -> Option<AXNode> {
-    // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
-    // the Swift reference: title → "title", description → (description).
-    // This is critical for Calculator where AXTitle="" but AXDescription="2"
-    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
-    // (parens), breaking _find_calc_button which searches for "(2)".
-    let title = attrs.string(NodeAttr::Title);
-    // Read AXValue once with enough type information to preserve the existing
-    // string-only markdown while also exposing numeric/boolean control state.
-    let copied_value = attrs.stringish(NodeAttr::Value);
-    let value = copied_value
-        .as_ref()
-        .and_then(|copied| copied.string_value.clone());
-    let value = value.filter(|v| !v.trim().is_empty());
-    let description = attrs.string(NodeAttr::Description);
-    let help = attrs
-        .string(NodeAttr::Help)
-        .filter(|h| !h.trim().is_empty());
-
-    if let Some(stop) = attrs.ipc_stop() {
-        *ipc_stop = Some(stop);
-        return None;
-    }
-
-    // AX action names have a separate API. Even an unnamed group can
-    // advertise a custom action. Share this one result with the kept row.
-    let Some(actions_applied) =
-        apply_messaging_timeout(**element, walk_deadline, AX_MESSAGING_TIMEOUT_SECONDS)
-    else {
-        *ipc_stop = Some(AxIpcStop::Timeout);
-        return None;
-    };
-    let actions_started = Instant::now();
-    let raw_actions = copy_action_names_checked(**element);
-    if let Err(error) = raw_actions {
-        if let Some(stop) = classify_ipc_error(
-            error,
-            actions_started.elapsed(),
-            actions_applied,
-            walk_deadline,
-            Instant::now(),
-        ) {
-            *ipc_stop = Some(stop);
-            return None;
-        }
-    }
-    let actions_confirmed_empty =
-        super::actions::confirmed_empty(raw_actions.as_deref().map_err(|&error| error));
+    title: Option<&str>,
+    description: Option<&str>,
+    has_value_or_help: bool,
+    read_names: impl FnOnce() -> Option<Result<Vec<String>, AXError>>,
+    read_settable: impl FnOnce() -> Option<bool>,
+) -> Option<RowActions> {
+    // Neither role nor the attribute batch proves an empty action list.
+    // Even static text can have a custom action, and WebKit gives text and
+    // images menu/scroll actions that spend an element index.
+    let raw_actions = read_names()?;
+    let actions_confirmed =
+        super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
     let advertised = super::actions::split(raw_actions.unwrap_or_default());
-    if collapse_layout_container(
-        role,
-        title.as_deref(),
-        description.as_deref(),
-        value.is_some() || help.is_some(),
-        || !advertised.custom.is_empty(),
-    ) {
+    let actions_confirmed_empty = actions_confirmed && advertised.is_empty();
+    if collapse_layout_container(role, title, description, has_value_or_help, || {
+        !advertised.custom.is_empty()
+    }) {
         return None;
     }
-    let named = !title.as_deref().unwrap_or("").trim().is_empty()
-        || !description.as_deref().unwrap_or("").trim().is_empty();
+    let named = title.is_some() || description.is_some();
     let advertised = layout_group_actions(role, named, advertised);
     // Some native controls expose no AX action names but do expose a writable
     // AXValue. Finder's transient inline-rename field is the important case:
@@ -1672,32 +1753,55 @@ unsafe fn read_row(
     // small family of value controls so arbitrary display nodes do not pay an
     // extra AX round trip.
     let value_settable = if advertised.is_empty() && role_supports_value_addressing(role) {
-        let Some(applied) =
-            apply_messaging_timeout(**element, walk_deadline, AX_MESSAGING_TIMEOUT_SECONDS)
-        else {
-            *ipc_stop = Some(AxIpcStop::Timeout);
-            return None;
-        };
-        let started = Instant::now();
-        match is_attribute_settable_checked(**element, "AXValue") {
-            Ok(settable) => settable,
-            Err(error) => {
-                if let Some(stop) = classify_ipc_error(
-                    error,
-                    started.elapsed(),
-                    applied,
-                    walk_deadline,
-                    Instant::now(),
-                ) {
-                    *ipc_stop = Some(stop);
-                    return None;
-                }
-                false
-            }
-        }
+        read_settable()?
     } else {
         false
     };
+    Some(RowActions {
+        advertised,
+        actions_confirmed_empty,
+        value_settable,
+    })
+}
+
+/// Decide whether this element has its own row. Child admission and
+/// sibling budgets are the same for kept rows and collapsed wrappers.
+unsafe fn read_row(
+    attrs: &NodeAttributes,
+    role: &str,
+    depth: usize,
+    parent_index: Option<usize>,
+    in_web_content: bool,
+    next_index: usize,
+    known_label: impl FnOnce(&Ax) -> Option<String>,
+) -> Option<AXNode> {
+    // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
+    // the Swift reference: title → "title", description → (description).
+    // This is critical for Calculator where AXTitle="" but AXDescription="2"
+    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
+    // (parens), breaking _find_calc_button which searches for "(2)".
+    let title = normalized_label(attrs.string(NodeAttr::Title));
+    // Read AXValue once with enough type information to preserve the existing
+    // string-only text while also exposing numeric/boolean control state.
+    let mut copied_value = attrs.stringish(NodeAttr::Value);
+    let value = normalized_label(copied_value.as_mut().and_then(|v| v.string_value.take()));
+    let description = normalized_label(attrs.string(NodeAttr::Description));
+    let help = attrs
+        .string(NodeAttr::Help)
+        .filter(|h| !h.trim().is_empty());
+
+    let RowActions {
+        advertised,
+        actions_confirmed_empty,
+        value_settable,
+    } = read_row_actions(
+        role,
+        title.as_deref(),
+        description.as_deref(),
+        value.is_some() || help.is_some(),
+        || attrs.action_names(),
+        || attrs.value_settable(),
+    )?;
     let actions_present = !advertised.is_empty();
     let mut frame_cache: Option<Option<[f64; 4]>> = None;
     let is_actionable = is_addressable(
@@ -1713,7 +1817,7 @@ unsafe fn read_row(
     // toolbar item in a window that is not key), not a reason to hide the row.
     // click, set_value and type_text re-read
     // AXEnabled before dispatch and refuse a disabled token target with
-    // `element_disabled` (`tools::refuse_if_disabled`). Native (non-web)
+    // `element_disabled` (`os::refuse::refuse_if_disabled`). Native (non-web)
     // actionless `AXLink` nodes skip this read so SwiftUI's `AXEnabled=false`
     // on clickable inline links is not published as disabled (#9254).
     let enabled =
@@ -1722,19 +1826,14 @@ unsafe fn read_row(
         } else {
             None
         };
-    let mut title_stop = None;
     let title = if is_actionable {
-        title_or_title_element(title.as_deref(), description.as_deref(), || {
-            let label = attrs.title_element()?;
-            let (text, stop) = title_element_text_within(label, walk_deadline);
-            title_stop = stop;
-            text
+        title_or_title_element(title, description.as_deref(), || {
+            attrs.title_text(known_label)
         })
     } else {
         title
     };
-    if let Some(stop) = title_stop.or_else(|| attrs.ipc_stop()) {
-        *ipc_stop = Some(stop);
+    if attrs.ipc_stop().is_some() {
         return None;
     }
     let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| attrs.string(attr));
@@ -1746,15 +1845,7 @@ unsafe fn read_row(
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty());
 
-    let visible_title = title.as_deref().unwrap_or("").trim().to_owned();
-    let visible_description = description.as_deref().unwrap_or("").trim().to_owned();
-    let visible_value = value.as_deref().unwrap_or("").trim().to_owned();
-
-    let has_content = !visible_title.is_empty()
-        || !visible_description.is_empty()
-        || !visible_value.is_empty()
-        || has_hint;
-
+    let has_content = title.is_some() || description.is_some() || value.is_some() || has_hint;
     if !keeps_row(role, is_actionable, has_content, help.is_some()) {
         return None;
     }
@@ -1763,47 +1854,32 @@ unsafe fn read_row(
     // Structured `elements` only contains actionable nodes. Keep all new AX
     // round-trips behind that same gate so display-only rows pay no cost.
     let control_state = read_control_state_if_actionable(is_actionable, || ControlState {
-        value_state: copied_value
-            .map(|copied| copied.state_value)
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| value.clone())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
-        value_description: attrs
-            .string(NodeAttr::ValueDescription)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
+        value_state: normalized_label(copied_value.map(|v| v.state_value)),
+        value_description: normalized_label(attrs.string(NodeAttr::ValueDescription)),
         min_value: attrs.number(NodeAttr::MinValue),
         max_value: attrs.number(NodeAttr::MaxValue),
         enabled,
         selected: attrs.bool(NodeAttr::Selected),
         url: if role_exposes_link_url(role) {
-            attrs
-                .url(NodeAttr::Url)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
+            normalized_label(attrs.url(NodeAttr::Url))
         } else {
             None
         },
     });
     let identifier = attrs.string(NodeAttr::Identifier);
-    if let Some(stop) = attrs.ipc_stop() {
-        *ipc_stop = Some(stop);
-        return None;
-    }
     Some(AXNode {
         element_index: is_actionable.then_some(next_index),
         role: role.to_owned(),
-        title: (!visible_title.is_empty()).then_some(visible_title),
-        value: (!visible_value.is_empty()).then_some(visible_value),
-        description: (!visible_description.is_empty()).then_some(visible_description),
+        title,
+        value,
+        description,
         placeholder: identity.placeholder,
         subrole: identity.subrole,
         identifier,
         help,
         actions: advertised.standard,
         custom_actions: advertised.custom,
-        element: Some(element.clone()),
+        element: Some(attrs.element.clone()),
         depth,
         parent_element_index: parent_index,
         frame,
@@ -1820,9 +1896,9 @@ unsafe fn read_row(
 
 pub(crate) fn is_web_content_role(role: &str) -> bool {
     let normalized = role
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase() as char)
         .collect::<String>();
     normalized.contains("webarea") || normalized.contains("documentweb") || normalized == "document"
 }
@@ -1833,7 +1909,13 @@ mod web_content_role_tests {
 
     #[test]
     fn recognizes_native_web_document_roles_without_marking_app_chrome() {
-        for role in ["AXWebArea", "AXDocumentWeb", "document"] {
+        for role in [
+            "AXWebArea",
+            "AXDocumentWeb",
+            "document",
+            "AXWeb-Area",
+            "Document_Web",
+        ] {
             assert!(is_web_content_role(role), "{role} must start web trust");
         }
         for role in ["AXWindow", "AXButton", "AXToolbar"] {
@@ -1842,24 +1924,15 @@ mod web_content_role_tests {
     }
 }
 
+#[cfg(test)]
 fn format_node_line(node: &AXNode) -> String {
-    node.text_row().markdown(
-        cua_driver_contract::Platform::Macos,
-        node.title.as_deref(),
-        node.help.as_deref(),
-    )
+    node.text_row().text(Platform::Macos).to_string()
 }
-
-/// Shown on the menu bar row. A read lists the menu titles and the items of
-/// an open menu only; the items of a closed menu are never read (see
-/// `super::menu_reads`).
-pub(crate) const COLLAPSED_MENU_NOTE: &str =
-    "(menus collapsed: closed menus are not read; run an item with invoke_menu path, \
-     which lists a level's items when a segment is not found)";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::accessibility::RowText;
     use std::cell::Cell;
 
     /// arunsanna/cua#7: a finished app whose main thread stalls for a moment
@@ -1998,12 +2071,151 @@ mod tests {
     }
 
     #[test]
-    fn rows_left_out_are_announced_with_the_ways_to_reach_them() {
-        let note = rows_out_of_view_note(4_980);
-        assert!(note.starts_with("4980 row(s)"), "{note}");
-        for remedy in ["query", "full_output:true", "scroll"] {
-            assert!(note.contains(remedy), "{note}");
+    fn one_action_read_preserves_custom_wrappers_and_clickable_leaves() {
+        let pin = "Name:Pin item\nTarget:0x0\nSelector:(null)";
+        let read = |role: &str, title, names| {
+            read_row_actions(
+                role,
+                title,
+                None,
+                false,
+                || Some(Ok(names)),
+                || panic!("unexpected writability probe for {role}"),
+            )
+            .expect("the row must survive action filtering")
+        };
+        for role in [
+            "AXGroup",
+            "AXScrollArea",
+            "AXGenericElement",
+            "AXStaticText",
+            "AXImage",
+            "AXSplitter",
+        ] {
+            let row = read(role, None, vec!["AXShowMenu".into(), pin.into()]);
+            assert_eq!(row.advertised.standard, ["AXShowMenu"]);
+            assert_eq!(row.advertised.custom[0].raw, pin);
+            assert!(!row.actions_confirmed_empty);
         }
+        for role in ["AXStaticText", "AXImage", "AXSplitter", "AXGenericElement"] {
+            assert!(read(role, None, vec![]).actions_confirmed_empty);
+            let menu = read(
+                role,
+                None,
+                vec!["AXShowMenu".into(), "AXScrollToVisible".into()],
+            );
+            assert_eq!(
+                menu.advertised.standard,
+                ["AXShowMenu", "AXScrollToVisible"]
+            );
+        }
+        let group = read("AXGroup", Some("Details"), vec!["AXPress".into()]);
+        assert_eq!(group.advertised.standard, ["AXPress"]);
+    }
+
+    #[test]
+    fn finder_rename_needs_writability_only_when_actions_are_absent() {
+        let rename = read_row_actions(
+            "AXTextField",
+            None,
+            None,
+            true,
+            || Some(Ok(vec![])),
+            || Some(true),
+        )
+        .unwrap();
+        assert!(rename.value_settable);
+        assert!(is_addressable(
+            "AXTextField",
+            false,
+            true,
+            rename.value_settable,
+            false,
+            || unreachable!()
+        ));
+        let field = read_row_actions(
+            "AXTextField",
+            None,
+            None,
+            true,
+            || Some(Ok(vec!["AXConfirm".into()])),
+            || panic!("redundant writability read"),
+        )
+        .unwrap();
+        assert!(!field.value_settable);
+    }
+
+    #[test]
+    fn swiftui_link_click_fallback_requires_confirmed_empty_actions() {
+        // #9254 requires positive evidence of no usable actions. A stale or
+        // timed-out link must never acquire the coordinate-click fallback.
+        for (reply, native, web, publishes_enabled) in [
+            (Ok(Vec::new()), true, false, false),
+            (Err(kAXErrorActionUnsupported), true, false, false),
+            (Err(kAXErrorCannotComplete), false, false, false),
+            (Err(kAXErrorFailure), false, false, false),
+            (Err(kAXErrorInvalidUIElement), false, false, false),
+            (Ok(vec!["AXShowMenu".to_owned()]), true, true, true),
+        ] {
+            let link = read_row_actions(
+                "AXLink",
+                None,
+                None,
+                false,
+                || Some(reply),
+                || unreachable!(),
+            )
+            .unwrap();
+            let actions = !link.advertised.is_empty();
+            let indexed = |in_web| {
+                is_addressable(
+                    "AXLink",
+                    actions,
+                    link.actions_confirmed_empty,
+                    link.value_settable,
+                    in_web,
+                    || Some([1., 2., 30., 10.]),
+                )
+            };
+            assert_eq!(indexed(false), native);
+            assert_eq!(indexed(true), web);
+            assert_eq!(
+                should_read_enabled(actions, link.value_settable, false),
+                publishes_enabled
+            );
+        }
+    }
+
+    #[test]
+    fn labels_reuse_only_observed_static_string_values_within_one_walk() {
+        let pid = std::process::id() as i32;
+        let label = Ax::app(pid).unwrap();
+        let proxy = Ax::app(pid).unwrap();
+        let mut labels = WalkLabels::default();
+        let mut nodes = vec![AXNode {
+            role: "AXStaticText".into(),
+            element: Some(label),
+            title: Some("Derived title".into()),
+            value_state: Some("1".into()),
+            ..text_field(None, None)
+        }];
+        assert_eq!(labels.value(&nodes, &proxy), None);
+        nodes.push(AXNode {
+            value: Some("Volume".into()),
+            ..nodes[0].clone()
+        });
+        assert_eq!(labels.value(&nodes, &proxy).as_deref(), Some("Volume"));
+        assert_eq!(labels.scanned, nodes.len());
+        nodes.push(nodes[0].clone());
+        assert_eq!(
+            labels.value(&nodes, &proxy),
+            None,
+            "empty value needs a fresh title read"
+        );
+        let mut next = WalkLabels::default();
+        assert_eq!(next.value(&[], &proxy), None);
+        nodes[1].role = "AXTextField".into();
+        assert_eq!(next.value(&nodes[..2], &proxy), None);
     }
 
     #[test]
@@ -2356,7 +2568,7 @@ mod tests {
         assert!(keeps_row("AXLink", false, true, false));
         assert!(!keeps_row("AXLink", false, false, false));
 
-        // Indexed actionless AXLink omits enabled=false from tree markdown while
+        // Indexed actionless AXLink omits enabled=false from the tree text while
         // a disabled link with AXPress still renders it.
         let inline_link = AXNode {
             element_index: Some(2),
@@ -2513,7 +2725,7 @@ mod tests {
             Some("Launch at login")
         );
         assert_eq!(
-            title_or_title_element(Some(" "), Some(""), label).as_deref(),
+            title_or_title_element(Some(" ".into()), Some(""), label).as_deref(),
             Some("Launch at login")
         );
         assert_eq!(title_or_title_element(None, None, || None), None);
@@ -2527,7 +2739,7 @@ mod tests {
     fn a_named_control_never_reads_its_title_element() {
         let unread = || -> Option<String> { panic!("AXTitleUIElement read for a named control") };
         assert_eq!(
-            title_or_title_element(Some("Save"), None, unread).as_deref(),
+            title_or_title_element(Some("Save".into()), None, unread).as_deref(),
             Some("Save")
         );
         assert_eq!(title_or_title_element(None, Some("2"), unread), None);
@@ -2639,9 +2851,8 @@ mod tests {
             Some(deadline),
             || start,
             |_| Ok("AXWindow"),
-            |_| Ok("window-row"),
-            |_, row| {
-                tree.push(row, 0, Some(0), Some("- [0] AXWindow".into()));
+            |_| {
+                tree.push("window-row", 0, Some(0), Some(RowText::default()));
                 Ok(true)
             },
             |_| Ok(vec!["child-1"]),
@@ -2663,7 +2874,6 @@ mod tests {
                 Ok("AXWebArea")
             },
             |_| panic!("copy_action_names_checked must be skipped after deadline expiry"),
-            |_, (): ()| panic!("emit_row must not run when read_row was skipped"),
             |_| panic!("children_of must be skipped after deadline expiry"),
         );
         assert_eq!(second, Err(AxIpcStop::Timeout));
@@ -2684,10 +2894,7 @@ mod tests {
             |_| Ok("AXButton"),
             |_| {
                 clock2.set(deadline + Duration::from_millis(1));
-                Ok("button-row")
-            },
-            |_, row| {
-                tree2.push(row, 0, Some(0), Some("- [0] AXButton".into()));
+                tree2.push("button-row", 0, Some(0), Some(RowText::default()));
                 Ok(true)
             },
             |_| panic!("children_of must be skipped once read_row exhausts deadline"),
@@ -2737,8 +2944,7 @@ mod tests {
                         seen_in_scope.set(element.current.get());
                         Ok("AXTable")
                     },
-                    |_| Ok("row"),
-                    |_, _| {
+                    |_| {
                         retained.push(Rc::clone(element));
                         if matches!(mode, Mode::StopAfterEmit) {
                             clock.set(deadline + Duration::from_millis(1));
@@ -2812,5 +3018,264 @@ mod tests {
         assert!(!fresh_tree.complete);
         assert_eq!(fresh_tree.budget.outcome().nodes_visited, 0);
         assert_eq!(fresh_tree.budget.outcome().stop, Some(WalkStop::Timeout));
+    }
+
+    #[test]
+    fn a_snapshot_walk_never_grants_itself_a_second_budget() {
+        // The recorder stops waiting for a state walk at timeout_ms plus a
+        // 1 s grace. An interactive read may take a fresh timeout_ms after
+        // the Chromium page-tree wait or a launch wait; a snapshot may not.
+        use std::time::Duration;
+
+        assert_eq!(
+            WalkPacing::Interactive.web_content_wait(),
+            super::super::enablement::WebContentWaitBudget::FullWindow,
+            "an agent's read keeps the full page-tree wait"
+        );
+        assert_eq!(
+            WalkPacing::Snapshot.web_content_wait(),
+            super::super::enablement::WebContentWaitBudget::Snapshot
+        );
+
+        let limit = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let first = Some(t0 + limit);
+        let after_setup = t0 + Duration::from_millis(600);
+        for (pacing, expected_setup, expected_walk) in [
+            (
+                WalkPacing::Interactive,
+                Some(after_setup + limit),
+                Some(after_setup + limit),
+            ),
+            (WalkPacing::Snapshot, first, first),
+        ] {
+            let hard = pacing.hard_deadline(first);
+            let mut waited_for_enablement = false;
+            let refreshed = deadline_after_enablement(
+                ChromiumEnablement::WebContentTimedOut,
+                first,
+                Some(limit),
+                &mut waited_for_enablement,
+                after_setup,
+            )
+            .expect("an enablement wait does not fail closed");
+            let setup = within_hard_deadline(refreshed, hard);
+            assert_eq!(setup, expected_setup, "{pacing:?} setup deadline");
+            // A launch wait also ran: the interactive walk gets a fresh
+            // timeout_ms, the snapshot still ends at its first deadline.
+            let walk = within_hard_deadline(
+                walk_deadline_for(setup, Some(limit), t0, true, true, after_setup),
+                hard,
+            );
+            assert_eq!(walk, expected_walk, "{pacing:?} walk deadline");
+        }
+
+        assert_eq!(within_hard_deadline(None, None), None);
+        assert_eq!(within_hard_deadline(None, first), first);
+        assert_eq!(within_hard_deadline(first, None), first);
+    }
+
+    #[test]
+    fn chromium_enablement_wait_grants_fresh_budget_to_top_level_and_walk() {
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(1);
+        let time_limit = Some(limit);
+
+        for outcome in [
+            ChromiumEnablement::WebContentTimedOut,
+            ChromiumEnablement::Waited,
+        ] {
+            let t0 = Instant::now();
+            let initial_deadline = Some(t0 + limit);
+            let after_wait = t0 + limit;
+
+            // Without refreshing the deadline, `copy_top_level` would time out
+            // immediately with 0 nodes once the web-content wait spent 1000 ms.
+            let starved: Result<(), AxIpcStop> = run_deadline_step(
+                initial_deadline,
+                after_wait,
+                AX_MESSAGING_TIMEOUT_SECONDS,
+                |_| panic!("expired initial deadline must refuse AX IPC"),
+            );
+            assert_eq!(starved, Err(AxIpcStop::Timeout));
+
+            let mut waited_for_enablement = false;
+            let refreshed = deadline_after_enablement(
+                outcome,
+                initial_deadline,
+                time_limit,
+                &mut waited_for_enablement,
+                after_wait,
+            )
+            .expect("enablement wait must not fail closed");
+            assert!(waited_for_enablement);
+            assert_eq!(refreshed, Some(after_wait + limit));
+
+            // `copy_top_level`, window scoping, and the walk all receive the
+            // refreshed 1000 ms budget, still clamped to `limit`.
+            let top_applied =
+                run_deadline_step(refreshed, after_wait, AX_MESSAGING_TIMEOUT_SECONDS, Ok)
+                    .expect("copy_top_level must receive fresh clamped budget");
+            assert!((top_applied - 1.0).abs() < 1e-4, "got {top_applied}");
+
+            let scoped = collect_top_level_candidates(
+                &["browser-window"],
+                refreshed,
+                || after_wait,
+                |item, applied| {
+                    assert!((applied - 1.0).abs() < 1e-4, "got {applied}");
+                    Ok(*item)
+                },
+            )
+            .expect("window scoping must succeed under refreshed deadline");
+            assert_eq!(scoped, vec!["browser-window"]);
+
+            let walk_deadline = walk_deadline_for(
+                refreshed,
+                time_limit,
+                t0,
+                false,
+                waited_for_enablement,
+                after_wait,
+            );
+            assert_eq!(walk_deadline, refreshed);
+
+            let mut budget = WalkBudget::new(1_000, 50);
+            let mut tree: Walk<'_, &str> = Walk::new(&mut budget, 10);
+            assert!(enter_walk_node(&mut tree, 0, 0, walk_deadline, after_wait));
+            let visited = run_node_phases(
+                walk_deadline,
+                || after_wait,
+                |applied| {
+                    assert!((applied - 1.0).abs() < 1e-4, "got {applied}");
+                    Ok("AXTextField")
+                },
+                |_| {
+                    tree.push("omnibox", 0, Some(0), Some(RowText::default()));
+                    Ok(false)
+                },
+                |_| Ok(Vec::<&str>::new()),
+            );
+            assert_eq!(visited, Ok(None));
+            assert_eq!(tree.nodes, vec!["omnibox"]);
+            assert_eq!(tree.budget.outcome().stop, None);
+            assert_eq!(tree.budget.outcome().nodes_visited, 1);
+
+            // A second waited outcome in the same walk never extends the
+            // deadline a second time.
+            let later = after_wait + Duration::from_millis(400);
+            assert_eq!(
+                deadline_after_enablement(
+                    outcome,
+                    refreshed,
+                    time_limit,
+                    &mut waited_for_enablement,
+                    later,
+                ),
+                Ok(refreshed),
+                "enablement budget refresh must apply at most once"
+            );
+        }
+
+        // Immediate enablement keeps the original setup deadline untouched.
+        let t0 = Instant::now();
+        let initial_deadline = Some(t0 + limit);
+        let mut waited_for_enablement = false;
+        assert_eq!(
+            deadline_after_enablement(
+                ChromiumEnablement::Immediate,
+                initial_deadline,
+                time_limit,
+                &mut waited_for_enablement,
+                t0 + limit,
+            ),
+            Ok(initial_deadline)
+        );
+        assert!(!waited_for_enablement);
+
+        // Node-only walks (`time_limit = None`) stay unbounded by wall clock.
+        assert_eq!(
+            deadline_after_enablement(
+                ChromiumEnablement::WebContentTimedOut,
+                None,
+                None,
+                &mut waited_for_enablement,
+                t0,
+            ),
+            Ok(None)
+        );
+
+        // When both launch-wait and enablement wait ran, total wall-clock
+        // budget stays capped at `2 * timeout_ms` instead of stacking to 3x,
+        // while a brief enablement wait still lets the walk get its full
+        // `timeout_ms` after launch-wait completes.
+        let total_cap = t0 + limit * 2;
+        let brief_refreshed = Some(t0 + Duration::from_millis(50) + limit);
+        let after_launch = t0 + Duration::from_millis(900);
+        assert_eq!(
+            walk_deadline_for(brief_refreshed, time_limit, t0, true, true, after_launch),
+            Some(after_launch + limit)
+        );
+        let late_refreshed = Some(t0 + limit * 2);
+        let after_slow_top_level = t0 + Duration::from_millis(1_800);
+        assert_eq!(
+            walk_deadline_for(
+                late_refreshed,
+                time_limit,
+                t0,
+                true,
+                true,
+                after_slow_top_level
+            ),
+            Some(total_cap)
+        );
+    }
+
+    #[test]
+    fn chromium_enablement_ipc_stop_fails_closed_without_refreshing_deadline() {
+        use cua_driver_core::walk_budget::WalkStop;
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(1);
+        for (stop, expected_walk_stop) in [
+            (AxIpcStop::AppUnresponsive, WalkStop::AppUnresponsive),
+            (AxIpcStop::Timeout, WalkStop::Timeout),
+        ] {
+            let t0 = Instant::now();
+            let mut setup_deadline = Some(t0 + limit);
+            let mut waited_for_enablement = false;
+            let err = deadline_after_enablement(
+                ChromiumEnablement::Stopped(stop),
+                setup_deadline,
+                Some(limit),
+                &mut waited_for_enablement,
+                t0 + limit,
+            )
+            .expect_err("real AxIpcStop must propagate fail-closed");
+            assert_eq!(err, stop);
+            assert!(!waited_for_enablement);
+
+            let mut launch_wait = LaunchWait::new(Some(limit));
+            // The one retry of an app that stopped answering is spent.
+            assert!(launch_wait.unresponsive_retry(t0, t0).is_some());
+            let mut waited_for_launch = false;
+            let mut budget = WalkBudget::new(1_000, 50);
+            // Pid 0 is never a launching app (see `ax::launch::tests`).
+            let pause = finish_setup_stop(
+                0,
+                Some(1),
+                err,
+                t0,
+                &mut setup_deadline,
+                &mut launch_wait,
+                &mut waited_for_launch,
+                &mut budget,
+            );
+            assert_eq!(pause, None);
+            assert!(!waited_for_launch);
+            assert_eq!(budget.outcome().stop, Some(expected_walk_stop));
+            assert_eq!(budget.outcome().nodes_visited, 0);
+        }
     }
 }

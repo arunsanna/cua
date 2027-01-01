@@ -15,7 +15,9 @@ use core_graphics::{
     geometry::CGPoint,
 };
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::{desktop_state::Dispatch, pacing, security_prompt::PromptInput};
+use cua_driver_core::{
+    desktop_state::Dispatch, drag_path::DragPath, pacing, security_prompt::PromptInput,
+};
 use foreign_types::ForeignType;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -24,11 +26,87 @@ use super::keyboard::{modifier_flags, with_global_modifier_keys};
 use super::skylight::{set_integer_field, set_window_location};
 use super::source::agent_event_source;
 use super::strict_timer;
+use crate::{
+    ax::bindings::{copy_bool_attr, Ax},
+    events::{AxSignal, AxWait},
+    hid_activity::{session_button_down, session_event_count},
+};
 
 /// Bounds on the wait between a desktop click's warp and its press.
 const WARP_SETTLE_CAP: Duration = Duration::from_millis(40);
 const WARP_POLL: Duration = Duration::from_millis(2);
 const WARP_TOLERANCE: f64 = 0.5;
+/// Between a warp and each of the two moves after it: WindowServer can drop a
+/// move posted in the same instant as the warp.
+const WARP_MOVE_GAP: Duration = Duration::from_millis(6);
+/// Between wheel notches: the rate at which a trackpad reports. An app that
+/// falls behind adds the queued deltas up, so a shorter gap loses no distance.
+const WHEEL_GAP: Duration = Duration::from_millis(8);
+
+/// Before restoring the user's pointer or app, wait for Quartz to consume
+/// the final up and, for a targeted gesture, for the app's main thread to
+/// answer. These signals only pace cleanup and never confirm an action.
+struct Release {
+    button: PointerButton,
+    count: u32,
+    pid: i32,
+    wait: AxWait<'static>,
+}
+
+impl Release {
+    fn arm(button: PointerButton) -> Self {
+        let pid = Dispatch::current().target().pid as i32;
+        let wait = AxWait::arm(
+            pid,
+            &[
+                AxSignal::FocusedElement,
+                AxSignal::ValueChanged,
+                AxSignal::Selection,
+                AxSignal::KeyWindow,
+            ],
+        );
+        let count = session_event_count(event_type(button, PointerKind::Up) as u32);
+        Self {
+            button,
+            count,
+            pid,
+            wait,
+        }
+    }
+
+    fn settle(self, cap: Duration) {
+        let until = Instant::now() + cap;
+        let kind = event_type(self.button, PointerKind::Up) as u32;
+        wait_for_release(
+            &self.wait,
+            cap,
+            self.count,
+            || session_event_count(kind),
+            || session_button_down(cg_button(self.button) as u32),
+            || {
+                self.pid <= 0
+                    || Ax::app(self.pid).is_some_and(|app| {
+                        app.read_until(until, |app| unsafe { copy_bool_attr(app, "AXFrontmost") })
+                            .is_some()
+                    })
+            },
+        );
+    }
+}
+
+fn wait_for_release(
+    wait: &AxWait<'_>,
+    cap: Duration,
+    armed: u32,
+    count: impl Fn() -> u32,
+    down: impl Fn() -> bool,
+    responded: impl Fn() -> bool,
+) -> bool {
+    wait.until(cap, |_| {
+        (count() != armed && !down() && responded()).then_some(())
+    })
+    .is_some()
+}
 
 /// The button a tool argument names.
 pub fn button_named(name: &str) -> Option<PointerButton> {
@@ -188,7 +266,7 @@ pub(super) fn mouse_event(
 /// because this transport has no pid addressing.
 ///
 /// `restore_cursor` puts the user's hardware cursor back after the events have
-/// been queued. `before_down` runs after the cursor warp settles, immediately
+/// been queued, unless the desktop is the agent's own. `before_down` runs after the cursor warp settles, immediately
 /// before the first mouse-down; an error from it cancels the click.
 pub fn click_desktop(
     prompt: PromptInput,
@@ -233,7 +311,9 @@ pub(crate) fn click_desktop_with_windows(
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
     let cursor = || CGEvent::new(source.clone()).map(|event| event.location());
-    let prior = restore_cursor
+    // On a desktop of its own the agent has no user's pointer to put back.
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    let prior = (restore_cursor && !direct)
         .then(cursor)
         .transpose()
         .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?;
@@ -246,7 +326,7 @@ pub(crate) fn click_desktop_with_windows(
     let _ = warp_cursor(point);
     // An isolated foreground step may need to restore another pointer.
     // A direct HID gesture uses the coordinates stamped on its own events.
-    if !cua_driver_core::desktop_state::DesktopMode::foreground() {
+    if !direct {
         // A synchronous Quartz location read normally observes the warp at once,
         // so the press goes ahead on the first read at the target. A display that
         // updates the location later is polled up to the old 40 ms bound.
@@ -257,10 +337,11 @@ pub(crate) fn click_desktop_with_windows(
             Duration::ZERO,
             || cursor().is_ok_and(|location| cursor_at(location, point)),
             || started.elapsed(),
-            sleep,
+            strict_timer::wait,
         );
     }
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
+    let mut release = None;
     let result = with_global_modifier_keys(modifiers, |flags| {
         // The warp posts no mouse event, so a view that arms a control on
         // pointer movement (Blender's buttons, other hover-gated custom views)
@@ -291,6 +372,10 @@ pub(crate) fn click_desktop_with_windows(
             Dispatch::current().admit()?;
             dispatch_mouse_event(PostRoute::Hid, 0, &down);
             strict_timer::wait(pacing::click_gap());
+            // This can be the last admitted click even in a multi-click.
+            if prior.is_some() {
+                release = Some(Release::arm(button));
+            }
             dispatch_mouse_event(PostRoute::Hid, 0, &up);
             if click_state < count {
                 strict_timer::wait(pacing::multi_click_gap());
@@ -302,7 +387,9 @@ pub(crate) fn click_desktop_with_windows(
     // Let AppKit consume the up event before the pointer is restored. The
     // exact foreground guard remains active around this entire helper.
     if let Some(prior) = prior {
-        sleep(Duration::from_millis(40));
+        if let Some(release) = release {
+            release.settle(Duration::from_millis(40));
+        }
         let _ = warp_cursor(prior);
     }
     result
@@ -329,7 +416,7 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     // instant was occasionally dropped (1 of 5 in the VM check). A second
     // move a moment later is harmless when the first one landed.
     for _ in 0..2 {
-        sleep(Duration::from_millis(15));
+        strict_timer::wait(WARP_MOVE_GAP);
         post_pointer_moved(point)?;
     }
     Ok(())
@@ -361,10 +448,10 @@ pub fn scroll_wheel_desktop(
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
     move_cursor_desktop(x, y)?;
-    sleep(Duration::from_millis(40));
+    strict_timer::wait(pacing::mouse_primer_settle());
     for tick in 0..ticks.max(1) {
         if tick != 0 {
-            sleep(Duration::from_millis(30));
+            strict_timer::wait(WHEEL_GAP);
         }
         Dispatch::current().admit()?;
         // AppKit does not reliably consume synthetic LINE-unit events posted
@@ -433,17 +520,6 @@ extern "C" {
     fn CGEventSetLocation(event: *mut std::ffi::c_void, x: f64, y: f64);
 }
 
-/// Prepare a raw background pixel click by making the target window AppKit-key
-/// without raising or restacking it and without taking key status from the
-/// user's window. Callers re-pin their cursor overlay after this returns, then
-/// post the click sequence.
-///
-/// Returns whether the private focus-without-raise recipe succeeded. Event
-/// posting remains best-effort when the private APIs are unavailable.
-pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
-    prepare_background_pixel_click_with_focus(pid, wid, None, false, None).0
-}
-
 fn prepare_background_pixel_click_inner(
     (pid, wid): (i32, u32),
     known_front: Option<Option<i32>>,
@@ -504,15 +580,14 @@ pub(crate) fn prepare_background_pixel_click_with_focus(
             // current front process made the user's key window resign key, and
             // re-activating that process afterwards did not make the window key
             // again, so the user's typing was dropped until they clicked it.
-            let psn = super::skylight::activate_without_raise_with_psn(pid, wid);
-            let activated = psn.is_some();
-            // Match Swift's settle interval so AppKit updates its active/key-window
-            // routing before the mouseMoved + primer + target stream arrives.
-            if activated {
-                target_psn = psn;
-                sleep(Duration::from_millis(50));
-            }
-            activated
+            // AppKit updates its active/key-window routing before the mouseMoved
+            // + primer + target stream arrives.
+            target_psn = super::skylight::activate_without_raise_settled(
+                pid,
+                wid,
+                Duration::from_millis(50),
+            );
+            target_psn.is_some()
         },
     );
     (activated, target_psn)
@@ -778,15 +853,56 @@ impl Gesture {
     }
 }
 
+/// Both edges use the same WindowServer gesture and target. A release
+/// never takes a new input loan, including during session teardown.
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> anyhow::Result<()> {
+    let pid = button.target.pid.0 as i32;
+    let wid = button.receiver as u32;
+    anyhow::ensure!(
+        matches!(
+            crate::windows::resolve_window_owner(pid, wid),
+            crate::windows::WindowOwner::SamePid
+        ),
+        "Pointer target no longer belongs to the app"
+    );
+    let gesture = Gesture {
+        source: agent_event_source()?,
+        route: background_route(),
+        pid,
+        wid: Some(wid),
+        button: button_named(&button.name).ok_or_else(|| anyhow::anyhow!("Invalid button"))?,
+        flags: CGEventFlags::CGEventFlagNull,
+        id: button.gesture,
+    };
+    if down {
+        Dispatch::current().admit()?;
+    }
+    gesture.post(&PointerStep {
+        kind: if down {
+            PointerKind::Down
+        } else {
+            PointerKind::Up
+        },
+        point: button.screen,
+        local: button.local,
+        click_state: 1,
+        phase: 0,
+        subtype: 3,
+        delay_after_ms: 0,
+    })
+}
+
 /// How a click posted to a pid must be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidClick {
-    /// Native AppKit/WebKit background click: leading `mouseMoved` plus target
-    /// down/up pairs with standard mouse pacing (no off-screen primer).
+    /// Background click: leading `mouseMoved`, the off-screen `(-1, -1)`
+    /// activation primer, then the target down/up pairs. Every pid-routed
+    /// background click gets the primer, not only Chromium: an unfocused
+    /// WebKit, Tauri or AppKit window otherwise treats the first click as
+    /// focus-only and swallows it. The primer is harmless to apps that do not
+    /// need it, and no process classification can decide it reliably (a
+    /// launching app has not loaded its framework yet).
     Background,
-    /// Chromium/Electron/CEF/GPUI background click: leading `mouseMoved`,
-    /// off-screen `(-1, -1)` activation primer, and target down/up pairs.
-    BackgroundChromium,
     /// The target reads delivered `NSEvent` coordinates (Java AWT/Swing), and
     /// takes neither Chromium's activation primer nor its 1 ms tap.
     JavaAwt,
@@ -798,19 +914,6 @@ impl PidClick {
     pub fn routed(foreground: bool) -> Self {
         if foreground {
             Self::Foreground
-        } else {
-            Self::Background
-        }
-    }
-
-    /// Select the routed click posture for `pid`, enabling Chromium's
-    /// off-screen primer only for Chromium, Electron, CEF, WebView2, and GPUI
-    /// processes (using the cached per-process toolkit table).
-    pub fn routed_for_pid(pid: i32, foreground: bool) -> Self {
-        if foreground {
-            Self::Foreground
-        } else if super::pointer_toolkit::needs_chromium_primer(pid) {
-            Self::BackgroundChromium
         } else {
             Self::Background
         }
@@ -843,11 +946,8 @@ pub fn click_pid(
         (PointerButton::Left, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(true, 0), count)
         }
-        (PointerButton::Left, _, PidClick::BackgroundChromium) => {
-            (background_route(), ClickRecipe::CHROMIUM, count)
-        }
         (PointerButton::Left, _, PidClick::Background) => {
-            (background_route(), ClickRecipe::mouse(false, 3), count)
+            (background_route(), ClickRecipe::CHROMIUM, count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
@@ -882,20 +982,14 @@ pub fn click_pid(
     Ok(true)
 }
 
-/// A press-drag-release from one point to another.
-#[derive(Clone, Copy)]
+/// A press-drag-release through two or more ordered waypoints.
+#[derive(Clone)]
 pub struct Drag<'a> {
-    pub from: Aim,
-    pub to: Aim,
+    pub waypoints: Vec<Aim>,
     pub duration_ms: u64,
     pub steps: usize,
     pub modifiers: &'a [&'a str],
     pub button: PointerButton,
-}
-
-/// The point `t` of the way from `from` to `to`.
-fn between(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
-    (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
 }
 
 /// Whether the background drag stamps the window-local point as its
@@ -903,7 +997,7 @@ fn between(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
 /// macOS 27 a screen-point stamp arrives as `locationInWindow == (screen_x,
 /// height - screen_y)`, so the drag lands shifted by the window's origin.
 fn window_location_is_window_local() -> bool {
-    crate::tools::macos_product_version()
+    crate::health_report::sw_vers_product_version()
         .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
         .is_some_and(|major| major >= 27)
 }
@@ -938,14 +1032,14 @@ const DRAG_SESSION_POLL: Duration = Duration::from_millis(4);
 /// the primer pair [`PRIMER_WINDOW_LOCAL`]), and `None` before, which reads it
 /// as the screen point.
 fn background_drag_plan(
-    from: (f64, f64),
-    to: (f64, f64),
+    waypoints: &[(f64, f64)],
     steps: usize,
     duration_ms: u64,
     window_origin: Option<(f64, f64)>,
 ) -> Vec<PointerStep> {
-    let steps = steps.max(1);
-    let step_delay_ms = duration_ms / steps as u64;
+    let path = DragPath::through(waypoints.to_vec(), steps);
+    let (from, to) = (path.start(), path.end());
+    let pause = path.pause(Duration::from_millis(duration_ms)).as_millis() as u64;
     let (origin, primer_local) = match window_origin {
         Some(origin) => (origin, PRIMER_WINDOW_LOCAL),
         None => ((0.0, 0.0), OFF_SCREEN),
@@ -965,12 +1059,14 @@ fn background_drag_plan(
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(PointerKind::Down, from, 30));
-    for i in 1..=steps {
-        // The last drag lands on the drop point; give the target one
-        // run-loop turn to process it before the release.
-        let delay = step_delay_ms.max(if i == steps { 50 } else { 0 });
-        let point = between(from, to, i as f64 / steps as f64);
-        plan.push(step(PointerKind::Dragged, point, delay));
+    plan.extend(
+        path.points()
+            .map(|point| step(PointerKind::Dragged, point, pause)),
+    );
+    // The last drag lands on the drop point; give the target one run-loop turn
+    // to process it before the release.
+    if let Some(last) = plan.last_mut() {
+        last.delay_after_ms = pause.max(50);
     }
     plan.push(step(PointerKind::Up, to, 100));
     plan
@@ -998,8 +1094,13 @@ pub fn drag_background(
     mut observe: impl FnMut(f64, f64),
     mut session_open: impl FnMut() -> bool,
 ) -> anyhow::Result<BackgroundDragOutcome> {
-    let (from, to) = (drag.from.screen, drag.to.screen);
-    let (wid, local) = drag.from.window.ok_or_else(|| {
+    anyhow::ensure!(
+        drag.waypoints.len() >= 2,
+        "a background drag needs at least two waypoints"
+    );
+    let from = drag.waypoints[0].screen;
+    let to = drag.waypoints.last().expect("at least 2 waypoints").screen;
+    let (wid, local) = drag.waypoints[0].window.ok_or_else(|| {
         anyhow::anyhow!("a background drag needs the exact target window (window_id)")
     })?;
     let window_origin =
@@ -1013,7 +1114,8 @@ pub fn drag_background(
         flags: modifier_flags(drag.modifiers),
         id: gesture_id(),
     };
-    let plan = background_drag_plan(from, to, drag.steps, drag.duration_ms, window_origin);
+    let screen_points: Vec<(f64, f64)> = drag.waypoints.iter().map(|aim| aim.screen).collect();
+    let plan = background_drag_plan(&screen_points, drag.steps, drag.duration_ms, window_origin);
     let drop_point = *plan
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
@@ -1064,7 +1166,7 @@ pub fn drag_background(
 /// Drag through the global HID queue without warping the hardware cursor.
 ///
 /// When targeting a window, the caller has already activated and focused it
-/// via `with_foreground_hid_activation`, so every event is posted unstamped in
+/// via [`super::skylight::ForegroundHold`], so every event is posted unstamped in
 /// screen space through `PostRoute::Hid` (`pid = 0`). Calling
 /// `CGDisplayWarpMouseCursorPosition` during a drag suppresses motion deltas on
 /// physical displays and misplaces the cursor on off-console/headless macOS
@@ -1075,21 +1177,27 @@ pub fn drag_background(
 /// same path and cadence.
 pub fn drag_foreground(
     prompt: PromptInput,
-    _pid: i32,
     drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
 ) -> anyhow::Result<()> {
-    let (from, to) = (drag.from.screen, drag.to.screen);
-    // The drag presses at its start and releases at its end; either landing
-    // on a prompt would answer it.
-    crate::security_prompt::refuse_points(prompt, &[from, to])?;
-    let step_delay = Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64);
+    anyhow::ensure!(
+        drag.waypoints.len() >= 2,
+        "a foreground drag needs at least two waypoints"
+    );
+    let screen_points: Vec<(f64, f64)> = drag.waypoints.iter().map(|aim| aim.screen).collect();
+    // Every waypoint is checked so neither the press, an interior waypoint, nor
+    // the release can land on a security prompt.
+    crate::security_prompt::refuse_points(prompt, &screen_points)?;
+    let from = screen_points[0];
+    let path = DragPath::through(screen_points, drag.steps);
+    let step_delay = path.pause(Duration::from_millis(drag.duration_ms));
 
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
+    let mut release = None;
     with_global_modifier_keys(drag.modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
-            foreground_drag_events(from, to, drag.steps),
+            foreground_drag_events(from, path),
             || dispatch.admit(),
             |spec| {
                 let point = CGPoint::new(spec.point.0, spec.point.1);
@@ -1107,6 +1215,8 @@ pub fn drag_foreground(
                 if spec.kind == PointerKind::Dragged {
                     event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, spec.delta.0);
                     event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, spec.delta.1);
+                } else if spec.kind == PointerKind::Up {
+                    release = Some(Release::arm(button));
                 }
                 dispatch_mouse_event(PostRoute::Hid, 0, &event);
                 Ok(())
@@ -1130,7 +1240,9 @@ pub fn drag_foreground(
     // The foreground wrapper restores the previous app immediately after this
     // function returns. Let the target's run loop consume the queued HID
     // gesture, including pointer-capture release, before that restore happens.
-    sleep(Duration::from_millis(100));
+    if let Some(release) = release {
+        release.settle(Duration::from_millis(100));
+    }
     Ok(())
 }
 
@@ -1176,12 +1288,7 @@ fn play_drag(
     Ok(())
 }
 
-fn foreground_drag_events(
-    from: (f64, f64),
-    to: (f64, f64),
-    steps: usize,
-) -> Vec<ForegroundDragEvent> {
-    let steps = steps.max(1);
+fn foreground_drag_events(from: (f64, f64), path: DragPath) -> Vec<ForegroundDragEvent> {
     let mut events = vec![
         ForegroundDragEvent {
             kind: PointerKind::Move,
@@ -1195,8 +1302,7 @@ fn foreground_drag_events(
         },
     ];
     let mut prev = (from.0.round() as i64, from.1.round() as i64);
-    for i in 1..=steps {
-        let point = between(from, to, i as f64 / steps as f64);
+    for point in path.points() {
         let cur = (point.0.round() as i64, point.1.round() as i64);
         let delta = (cur.0.saturating_sub(prev.0), cur.1.saturating_sub(prev.1));
         prev = cur;
@@ -1208,7 +1314,7 @@ fn foreground_drag_events(
     }
     events.push(ForegroundDragEvent {
         kind: PointerKind::Up,
-        point: to,
+        point: path.at(1.0),
         delta: (0, 0),
     });
     events
@@ -1241,9 +1347,8 @@ fn global_mouse_event(
 /// POSITIVE `delta_x_per_tick` reveals content to the LEFT; NEGATIVE to the
 /// RIGHT. The direction→delta mapping lives in the `scroll` tool.
 ///
-/// `ticks` discrete wheel events are posted (one per notch), mirroring the
-/// keystroke path's `amount` repetitions, each separated by a short gap so the
-/// renderer animates per-notch instead of coalescing into a single jump.
+/// `ticks` discrete wheel events are posted (one per notch), [`WHEEL_GAP`]
+/// apart, mirroring the keystroke path's `amount` repetitions.
 pub fn scroll_wheel_at(
     pid: i32,
     aim: Aim,
@@ -1273,11 +1378,11 @@ pub fn scroll_wheel_at(
         subtype: 3,
     });
     post_stamped(PostRoute::SkyLightAndPublic, pid, &moved, stamp);
-    sleep(pacing::mouse_primer_settle());
+    strict_timer::wait(pacing::mouse_primer_settle());
 
     for tick in 0..ticks.max(1) {
         if tick != 0 {
-            sleep(Duration::from_millis(30));
+            strict_timer::wait(WHEEL_GAP);
         }
         Dispatch::current().admit()?;
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
@@ -1510,6 +1615,28 @@ mod tests {
 
     const AT: (f64, f64) = (100.0, 100.0);
 
+    #[test]
+    fn release_requires_a_new_up_a_released_button_and_an_app_reply() {
+        let signals = crate::events::AxSignals::new();
+        let wait = signals.arm(42, &[AxSignal::ValueChanged]);
+        signals.notify(42, AxSignal::ValueChanged);
+        let ready = |count, down, replied| {
+            wait_for_release(
+                &wait,
+                Duration::ZERO,
+                u32::MAX,
+                || count,
+                || down,
+                || replied,
+            )
+        };
+        assert!(!ready(u32::MAX, false, true));
+        assert!(!ready(0, true, true));
+        assert!(!ready(0, false, false));
+        // A wrapped Quartz counter is still a new event.
+        assert!(ready(0, false, true));
+    }
+
     fn in_window() -> Aim {
         Aim::in_window(7, AT, (10.0, 10.0))
     }
@@ -1520,8 +1647,7 @@ mod tests {
 
     fn drag(from: Aim, to: Aim) -> Drag<'static> {
         Drag {
-            from,
-            to,
+            waypoints: vec![from, to],
             duration_ms: 0,
             steps: 1,
             modifiers: &[],
@@ -1585,7 +1711,7 @@ mod tests {
         let mut sent = Vec::new();
         let mut calls = 0;
         let result = play_drag(
-            foreground_drag_events((1., 1.), (9., 9.), 4),
+            foreground_drag_events((1., 1.), DragPath::new((1., 1.), (9., 9.), 4)),
             || {
                 calls += 1;
                 anyhow::ensure!(calls < 4, "focus moved");
@@ -1672,7 +1798,7 @@ mod tests {
             in_window(),
             PointerButton::Left,
             2,
-            PidClick::BackgroundChromium,
+            PidClick::Background,
             &|| {
                 asked.set(asked.get() + 1);
                 false
@@ -1685,7 +1811,7 @@ mod tests {
 
     #[test]
     fn background_route_stamps_the_window_local_point_a_real_click_carries() {
-        let frame = crate::tools::px_frame::WindowPxFrame {
+        let frame = crate::os::px_frame::WindowPxFrame {
             bounds: crate::windows::WindowBounds {
                 x: 170.0,
                 y: 194.0,
@@ -1727,7 +1853,8 @@ mod tests {
 
     #[test]
     fn foreground_drag_plan_is_one_coherent_gesture() {
-        let events = foreground_drag_events((10.0, 20.0), (40.0, 80.0), 3);
+        let events =
+            foreground_drag_events((10.0, 20.0), DragPath::new((10.0, 20.0), (40.0, 80.0), 3));
         let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
         assert_eq!(
             kinds,
@@ -1773,7 +1900,7 @@ mod tests {
 
     #[test]
     fn foreground_drag_plan_keeps_a_drag_sample_for_zero_steps() {
-        let events = foreground_drag_events((1.0, 2.0), (3.0, 4.0), 0);
+        let events = foreground_drag_events((1.0, 2.0), DragPath::new((1.0, 2.0), (3.0, 4.0), 0));
         assert_eq!(events.len(), 4);
         assert_eq!(events[2].kind, PointerKind::Dragged);
         assert_eq!(events[2].point, (3.0, 4.0));
@@ -1783,19 +1910,16 @@ mod tests {
 
     #[test]
     fn foreground_drag_posts_unstamped_hid_events_with_deltas_and_no_cursor_warps() {
-        for (pid, path) in [
-            (4242, window_drag((10.0, 20.0), (40.0, 80.0), 3)),
-            (
-                0,
-                Drag {
-                    steps: 3,
-                    ..drag(Aim::desktop(10.0, 20.0), Aim::desktop(40.0, 80.0))
-                },
-            ),
+        for path in [
+            window_drag((10.0, 20.0), (40.0, 80.0), 3),
+            Drag {
+                steps: 3,
+                ..drag(Aim::desktop(10.0, 20.0), Aim::desktop(40.0, 80.0))
+            },
         ] {
             let capture = Capture::start(true);
             let mut observed = Vec::new();
-            drag_foreground(PromptInput::Allow, pid, path, |x, y| observed.push((x, y))).unwrap();
+            drag_foreground(PromptInput::Allow, path, |x, y| observed.push((x, y))).unwrap();
 
             assert_eq!(
                 capture.warps(),
@@ -1849,7 +1973,7 @@ mod tests {
 
     #[test]
     fn foreground_drag_deltas_accumulate_without_rounding_drift() {
-        let events = foreground_drag_events((0.0, 0.0), (10.0, -5.0), 3);
+        let events = foreground_drag_events((0.0, 0.0), DragPath::new((0.0, 0.0), (10.0, -5.0), 3));
         let deltas: Vec<_> = events
             .iter()
             .filter(|event| event.kind == PointerKind::Dragged)
@@ -1880,7 +2004,10 @@ mod tests {
 
     #[test]
     fn foreground_drag_deltas_saturate_on_extreme_coordinates() {
-        let single = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 1);
+        let single = foreground_drag_events(
+            (-1e20, -1e20),
+            DragPath::new((-1e20, -1e20), (1e20, 1e20), 1),
+        );
         assert_eq!(single.len(), 4);
         assert_eq!(single[0].delta, (0, 0));
         assert_eq!(single[1].delta, (0, 0));
@@ -1888,7 +2015,10 @@ mod tests {
         assert_eq!(single[2].delta, (i64::MAX, i64::MAX));
         assert_eq!(single[3].delta, (0, 0));
 
-        let multi = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 3);
+        let multi = foreground_drag_events(
+            (-1e20, -1e20),
+            DragPath::new((-1e20, -1e20), (1e20, 1e20), 3),
+        );
         let deltas: Vec<_> = multi
             .iter()
             .filter(|event| event.kind == PointerKind::Dragged)
@@ -1896,7 +2026,8 @@ mod tests {
             .collect();
         assert_eq!(deltas, [(0, 0), (i64::MAX, i64::MAX), (0, 0)]);
 
-        let reverse = foreground_drag_events((1e20, 1e20), (-1e20, -1e20), 1);
+        let reverse =
+            foreground_drag_events((1e20, 1e20), DragPath::new((1e20, 1e20), (-1e20, -1e20), 1));
         assert_eq!(reverse[2].delta, (i64::MIN, i64::MIN));
     }
 
@@ -1955,25 +2086,6 @@ mod tests {
             capture.posted(),
             [
                 Posted::new("MouseMoved", PostRoute::SkyLight, 0),
-                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
-                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
-            ]
-        );
-        assert_eq!(capture.locations(), [AT; 3]);
-    }
-
-    #[test]
-    fn chromium_background_left_click_includes_offscreen_primer_through_skylight() {
-        let capture = Capture::start(true);
-        click(
-            in_window(),
-            PointerButton::Left,
-            PidClick::BackgroundChromium,
-        );
-        assert_eq!(
-            capture.posted(),
-            [
-                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
                 // Off-screen primer pair that satisfies Chromium's activation gate.
                 Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
@@ -1989,17 +2101,6 @@ mod tests {
         let capture = Capture::start(false);
         click(in_window(), PointerButton::Left, PidClick::Background);
         let posted = capture.posted();
-        assert_eq!(posted.len(), 3);
-        assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
-
-        drop(capture);
-        let chromium = Capture::start(false);
-        click(
-            in_window(),
-            PointerButton::Left,
-            PidClick::BackgroundChromium,
-        );
-        let posted = chromium.posted();
         assert_eq!(posted.len(), 5);
         assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
     }
@@ -2100,6 +2201,45 @@ mod tests {
         );
     }
 
+    /// The gap keeps each move clear of the warp, which can swallow one.
+    #[test]
+    fn a_pointer_move_is_posted_twice_after_its_warp() {
+        let capture = Capture::start(true);
+        let started = Instant::now();
+        move_cursor_desktop(163.0, 159.0).unwrap();
+        assert!(started.elapsed() >= WARP_MOVE_GAP * 2);
+        assert_eq!(capture.warps(), 1);
+        let moved = Posted::new("MouseMoved", PostRoute::Hid, 0);
+        assert_eq!(capture.posted(), [moved.clone(), moved]);
+        assert_eq!(capture.locations(), [(163.0, 159.0); 2]);
+    }
+
+    #[test]
+    fn a_scroll_posts_every_notch_apart() {
+        let capture = Capture::start(true);
+        let started = Instant::now();
+        scroll_wheel_at(1, in_window(), -120, 0, 4).unwrap();
+        assert!(started.elapsed() >= WHEEL_GAP * 3);
+        let posted = capture.posted();
+        assert_eq!(posted.len(), 5, "one move and four notches: {posted:?}");
+        assert_eq!(posted[0].event, "MouseMoved");
+        assert!(posted[1..].iter().all(|post| post.event == "ScrollWheel"));
+    }
+
+    #[tokio::test]
+    async fn only_a_borrowed_desktop_gets_its_pointer_back() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        for (mode, warps) in [(DesktopMode::Background, 2), (DesktopMode::Foreground, 1)] {
+            mode.scope(async {
+                let capture = Capture::start(true);
+                let (allow, left) = (PromptInput::Allow, PointerButton::Left);
+                click_desktop(allow, (5.0, 5.0), left, 1, &[], true, &|| Ok(())).unwrap();
+                assert_eq!(capture.warps(), warps, "{mode:?}");
+            })
+            .await;
+        }
+    }
+
     #[test]
     fn window_less_right_click_posts_one_down_up_pair() {
         let capture = Capture::start(true);
@@ -2126,7 +2266,7 @@ mod tests {
     #[test]
     fn background_drag_plan_is_one_gesture_from_start_to_drop() {
         use PointerKind::*;
-        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400, None);
+        let plan = background_drag_plan(&[(100.0, 200.0), (300.0, 100.0)], 4, 400, None);
         let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
         assert_eq!(
             kinds,
@@ -2158,11 +2298,32 @@ mod tests {
     }
 
     #[test]
+    fn background_drag_plan_follows_multipoint_waypoints_with_single_press_and_release() {
+        use PointerKind::*;
+        let plan = background_drag_plan(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], 4, 400, None);
+        let gesture: Vec<_> = plan[3..]
+            .iter()
+            .map(|step| (step.kind, step.point))
+            .collect();
+        assert_eq!(
+            gesture,
+            [
+                (Down, (0.0, 0.0)),
+                (Dragged, (50.0, 0.0)),
+                (Dragged, (100.0, 0.0)),
+                (Dragged, (100.0, 50.0)),
+                (Dragged, (100.0, 100.0)),
+                (Up, (100.0, 100.0)),
+            ]
+        );
+    }
+
+    #[test]
     fn macos_27_background_drag_stamps_window_local_points() {
         // A window at (170, 194): on macOS 27 a screen-point stamp at
         // (270, 294) would land at (270, 294) inside the window, not (100, 100).
         let origin = (170.0, 194.0);
-        let plan = |origin| background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0, origin);
+        let plan = |origin| background_drag_plan(&[(270.0, 294.0), (370.0, 394.0)], 2, 0, origin);
         let stamps: Vec<_> = plan(Some(origin))
             .iter()
             .map(|step| (step.kind, step.local))
@@ -2194,7 +2355,7 @@ mod tests {
 
     #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
-        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, None);
+        let plan = background_drag_plan(&[(0.0, 0.0), (10.0, 0.0)], 0, 0, None);
         let drags: Vec<_> = plan
             .iter()
             .filter(|step| step.kind == PointerKind::Dragged)
@@ -2345,7 +2506,8 @@ mod tests {
     /// its first warp or event. Removing one of those checks fails here.
     #[test]
     fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 5] = [
             ("click_desktop", |prompt| {
@@ -2361,22 +2523,20 @@ mod tests {
             }),
             ("drag_foreground", |prompt| {
                 let path = drag(Aim::desktop(5.0, 5.0), Aim::desktop(6.0, 6.0));
-                drag_foreground(prompt, 0, path, |_, _| {})
+                drag_foreground(prompt, path, |_, _| {})
             }),
             ("drag_foreground (window)", |prompt| {
-                drag_foreground(prompt, 1, window_drag((5.0, 5.0), (6.0, 6.0), 1), |_, _| {})
+                drag_foreground(prompt, window_drag((5.0, 5.0), (6.0, 6.0), 1), |_, _| {})
             }),
         ];
         let _prompt = PromptShown::start();
         for (name, primitive) in primitives {
             let capture = Capture::start(true);
             let error = primitive(PromptInput::Refuse).expect_err(name);
-            assert_eq!(
-                error
-                    .downcast_ref::<PromptProtected>()
-                    .map(|p| p.owner.as_str()),
-                Some("SecurityAgent"),
-                "{name}: {error}"
+            let refusal = Refusal::from(error);
+            assert!(
+                refusal.is(RefusalCode::SecurityPromptProtected),
+                "{name}: {refusal}"
             );
             assert!(capture.posted().is_empty(), "{name} posted onto the prompt");
             assert_eq!(capture.warps(), 0, "{name} moved the cursor");
@@ -2400,7 +2560,8 @@ mod tests {
     /// on a prompt answers it, so each endpoint is checked on its own.
     #[test]
     fn a_hid_drag_is_refused_when_either_end_is_on_a_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os::{Refusal, RefusalCode};
         // The prompt covers (100..200, 100..200); the other end is off it.
         let _prompt = PromptShown::over((100.0, 100.0, 100.0, 100.0));
         for (from, to) in [
@@ -2412,9 +2573,9 @@ mod tests {
                 window_drag(from, to, 1),
             ] {
                 let capture = Capture::start(true);
-                let result = drag_foreground(PromptInput::Refuse, 1, path, |_, _| {});
+                let result = drag_foreground(PromptInput::Refuse, path, |_, _| {});
                 let error = result.expect_err("a drag onto or off a prompt is refused");
-                assert!(error.is::<PromptProtected>(), "{error}");
+                assert!(Refusal::from(error).is(RefusalCode::SecurityPromptProtected));
                 assert!(capture.posted().is_empty(), "{from:?}->{to:?} posted");
                 assert_eq!(capture.warps(), 0);
             }
@@ -2423,7 +2584,6 @@ mod tests {
         let capture = Capture::start(true);
         drag_foreground(
             PromptInput::Refuse,
-            0,
             drag(Aim::desktop(10.0, 10.0), Aim::desktop(20.0, 20.0)),
             |_, _| {},
         )

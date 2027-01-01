@@ -61,7 +61,9 @@ pub fn desktop_state_input(
 ) -> Result<cua_driver_contract::GetDesktopStateInput, ToolResult> {
     use cua_driver_contract::{GetDesktopStateInput, ToolInput};
     let input: GetDesktopStateInput = parse_typed_input(GetDesktopStateInput::TOOL_NAME, args)?;
-    input.validate().map_err(ToolResult::error)?;
+    input.validate().map_err(|detail| {
+        crate::os::Refusal::new(crate::os::RefusalCode::InvalidArguments, detail)
+    })?;
     Ok(input)
 }
 
@@ -106,8 +108,7 @@ pub fn parse_legacy_click_input(
     parse_typed_input("click", Value::Object(projected))
 }
 
-/// A hover must never fall through to button dispatch or silently ignore a
-/// capture binding. Only an explicit desktop target can move the real pointer.
+/// A hover must never silently ignore a click argument. Only an explicit desktop target can move the real pointer.
 pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     let x = args.require_f64("x")?;
     let y = args.require_f64("y")?;
@@ -117,7 +118,7 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
         "modifiers",
         "element_token",
         "element_index",
-        "capture_id",
+        "hold",
         "action",
         "debug_image_out",
         "coordinate_frame",
@@ -127,8 +128,9 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
         || args.get("pid").is_some() != args.get("window_id").is_some()
     {
         return Err(ToolResult::error(
-            "Hover requires x and y, without a click count, modifiers, element action or capture binding."
-        ).with_structured(serde_json::json!({"code":"invalid_arguments"})));
+            "Hover requires x and y, without a click count, modifiers, hold or element action.",
+        )
+        .with_structured(serde_json::json!({"code":"invalid_arguments"})));
     }
     Ok((x, y))
 }
@@ -139,108 +141,6 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
 pub fn sanitize_reserved_args(args: &mut Value) {
     if let Some(object) = args.as_object_mut() {
         object.retain(|key, _| !key.starts_with('_'));
-    }
-}
-
-/// Resolve and apply the session identity for one tool call at a trusted
-/// transport boundary, returning the effective `_session_id`.
-///
-/// Public naming and the transport's lifecycle identity resolve
-/// independently. A non-empty `session` label is mirrored into the reserved
-/// `_session_id`; otherwise the transport's own session (a per-connection
-/// lease or MCP HTTP session) becomes the implicit lifecycle key.
-/// `_transport_session_id` always carries the transport session. Any
-/// caller-supplied value for either reserved key is replaced, never trusted.
-/// With neither a label nor a transport session the call stays anonymous.
-pub fn apply_session_identity(args: &mut Value, transport_session: Option<&str>) -> Option<String> {
-    let object = args.as_object_mut()?;
-    let effective = object
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty())
-        .or(transport_session)
-        .map(str::to_owned);
-    object.remove("_session_id");
-    object.remove("_transport_session_id");
-    if let Some(id) = &effective {
-        object.insert("_session_id".to_owned(), Value::String(id.clone()));
-    }
-    if let Some(id) = transport_session {
-        object.insert(
-            "_transport_session_id".to_owned(),
-            Value::String(id.to_owned()),
-        );
-    }
-    effective
-}
-
-#[cfg(test)]
-mod session_identity_tests {
-    use super::apply_session_identity;
-    use serde_json::json;
-
-    #[test]
-    fn public_label_and_transport_session_resolve_independently() {
-        // (args, transport session) -> (effective _session_id, _transport_session_id)
-        for (mut args, transport, session_id, transport_id) in [
-            (
-                json!({ "x": 1, "session": "research-1" }),
-                None,
-                Some("research-1"),
-                None,
-            ),
-            (
-                json!({ "session": "capability-session" }),
-                Some("proxy-session"),
-                Some("capability-session"),
-                Some("proxy-session"),
-            ),
-            // The transport session drives the implicit lifecycle without
-            // manufacturing a caller-visible public `session` label.
-            (
-                json!({ "x": 1 }),
-                Some("mcp-123"),
-                Some("mcp-123"),
-                Some("mcp-123"),
-            ),
-            (
-                json!({ "session": "" }),
-                Some("mcp-1"),
-                Some("mcp-1"),
-                Some("mcp-1"),
-            ),
-            (json!({ "x": 1 }), None, None, None),
-            // Caller-supplied reserved keys are replaced or removed.
-            (
-                json!({ "_session_id": "caller-set", "_transport_session_id": "forged" }),
-                Some("mcp-999"),
-                Some("mcp-999"),
-                Some("mcp-999"),
-            ),
-            (
-                json!({ "_session_id": "caller-set", "_transport_session_id": "forged" }),
-                None,
-                None,
-                None,
-            ),
-        ] {
-            let before = args.clone();
-            let effective = apply_session_identity(&mut args, transport);
-            assert_eq!(effective.as_deref(), session_id, "{before}");
-            assert_eq!(args["_session_id"].as_str(), session_id, "{before}");
-            assert_eq!(
-                args["_transport_session_id"].as_str(),
-                transport_id,
-                "{before}"
-            );
-            assert_eq!(args.get("session"), before.get("session"), "{before}");
-        }
-
-        let mut not_an_object = json!(["session"]);
-        assert_eq!(
-            apply_session_identity(&mut not_an_object, Some("mcp")),
-            None
-        );
     }
 }
 
@@ -382,9 +282,10 @@ pub trait ArgsExt {
 
     // ── Arrays ────────────────────────────────────────────────────────────
     /// Extract an array of strings (for `modifiers`, `keys`, `urls`,
-    /// `attributes`, etc.). Returns an empty vec if the field is
-    /// absent or not an array. Non-string elements are skipped.
-    fn str_array(&self, name: &str) -> Vec<String>;
+    /// `attributes`, etc.). Empty if the field is absent or null. Anything
+    /// else is refused, never dropped: a chord without its modifiers or a
+    /// launch without its URL is a different action.
+    fn str_array(&self, name: &str) -> Result<Vec<String>, ToolResult>;
 }
 
 impl ArgsExt for Value {
@@ -461,15 +362,20 @@ impl ArgsExt for Value {
         self.opt_bool(name).unwrap_or(default)
     }
 
-    fn str_array(&self, name: &str) -> Vec<String> {
-        self.get(name)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn str_array(&self, name: &str) -> Result<Vec<String>, ToolResult> {
+        let Some(value) = self.get(name).filter(|value| !value.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let strings = value.as_array().and_then(|items| {
+            let strings = items.iter().map(|item| item.as_str().map(str::to_owned));
+            strings.collect()
+        });
+        strings.ok_or_else(|| {
+            ToolResult::error(format!(
+                "{name} must be an array of strings, even for a single value. Nothing was done."
+            ))
+            .with_structured(json!({"code": "invalid_arguments", "field": name}))
+        })
     }
 }
 
@@ -515,14 +421,23 @@ mod tests {
 
     #[test]
     fn str_array_handles_absent_and_non_string_entries() {
-        let args = json!({});
-        assert_eq!(args.str_array("modifiers"), Vec::<String>::new());
+        for args in [json!({}), json!({ "modifiers": null })] {
+            assert_eq!(args.str_array("modifiers").unwrap(), Vec::<String>::new());
+        }
 
-        let args = json!({ "modifiers": ["ctrl", "shift", 42, "alt"] });
+        let args = json!({ "modifiers": ["ctrl", "shift", "alt"] });
         assert_eq!(
-            args.str_array("modifiers"),
+            args.str_array("modifiers").unwrap(),
             vec!["ctrl".to_owned(), "shift".to_owned(), "alt".to_owned()]
         );
+
+        for malformed in [json!("ctrl"), json!(["ctrl", "shift", 42, "alt"])] {
+            let args = json!({ "modifiers": malformed });
+            let refusal = args.str_array("modifiers").unwrap_err();
+            let refusal = refusal.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments", "{args}");
+            assert_eq!(refusal["field"], "modifiers");
+        }
     }
 }
 

@@ -7,16 +7,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::warn;
 
-use crate::authorization::authorize_tool_call;
-use crate::driver_surface::DriverSurface;
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
-use crate::tool::ToolRegistry;
+use crate::restrictions::authorize_tool_call;
+use crate::session::SessionTransport;
+use crate::wire::Wire;
 
 /// Runtime contract consumed by protocol adapters such as MCP.
 ///
 /// The standalone server implements this with the public Cua Driver SDK; the
-/// `ToolRegistry` implementation remains for core-level tests and embedders.
+/// `Wire` implementation remains for core-level tests and embedders.
 /// Keeping the protocol dependent on this small contract prevents transports
 /// from reaching through the SDK into its private platform registry.
 #[async_trait::async_trait]
@@ -39,20 +39,30 @@ pub trait ToolProvider: Send + Sync {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String>;
+
+    /// The connection lease is authenticated by the transport and cannot be supplied by clients.
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        _owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.invoke_tool(name, arguments).await
+    }
 }
 
 #[async_trait::async_trait]
-impl ToolProvider for ToolRegistry {
+impl ToolProvider for Wire {
     async fn tools_list(&self) -> serde_json::Value {
-        ToolRegistry::tools_list_live(self).await
+        Wire::tools_list_live(self).await
     }
 
     fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
-        std::borrow::Cow::Owned(ToolRegistry::tools_list(self))
+        std::borrow::Cow::Owned(Wire::tools_list(self))
     }
 
     fn is_known_tool(&self, name: &str) -> bool {
-        ToolRegistry::is_known_tool(self, name)
+        self.get_def(name).is_some()
     }
 
     async fn invoke_tool(
@@ -60,58 +70,41 @@ impl ToolProvider for ToolRegistry {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        serde_json::to_value(self.invoke_from_trusted_adapter(name, arguments).await)
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        serde_json::to_value(self.invoke_transport(name, arguments, owner).await)
             .map_err(|error| format!("Serialize error: {error}"))
     }
 }
 
-/// A shut-down surface offers no tools and answers no call.
-#[async_trait::async_trait]
-impl ToolProvider for DriverSurface {
-    async fn tools_list(&self) -> serde_json::Value {
-        if !self.is_running() {
-            return serde_json::json!({"tools": []});
-        }
-        self.registry().tools_list_live().await
-    }
-
-    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
-        std::borrow::Cow::Owned(self.registry().tools_list())
-    }
-
-    fn is_known_tool(&self, name: &str) -> bool {
-        DriverSurface::is_known_tool(self, name)
-    }
-
-    async fn invoke_tool(
-        &self,
-        name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let result = DriverSurface::invoke_from_trusted_adapter(self, name, arguments)
-            .await
-            .ok_or("the Cua Driver runtime has been shut down")?;
-        serde_json::to_value(result).map_err(|error| format!("Serialize error: {error}"))
-    }
-}
-
-/// Receives privacy-bounded observations from the stdio MCP transport.
+/// Receives privacy-bounded observations of MCP and daemon requests.
 ///
 /// The observer never receives tool arguments, text/image content, response
-/// bodies, arbitrary MCP metadata, or raw errors. HTTP dispatch reuses the
-/// bounded tool timer directly; HTTP session-start telemetry remains deferred
-/// until the transport has explicit session semantics.
-pub trait StdioObserver: Send + Sync + 'static {
+/// bodies, arbitrary MCP metadata, or raw errors.
+pub trait ServerObserver: Send + Sync + 'static {
     fn on_session_started(&self, metadata: InitializeMetadata);
-    fn on_tool_completed(&self, outcome: ToolCompletionObservation);
+    fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: SessionTransport);
+    /// A daemon call ran in the agent session `session`. The label only pairs
+    /// a session's calls with its end and must not leave the process. Called
+    /// for every call but `end_session`; `explicit` marks `start_session`.
+    fn on_agent_call(&self, session: &str, explicit: bool, transport: SessionTransport);
+    /// The call returned a result. `modalities` are fixed names.
+    fn on_agent_call_completed(&self, session: &str, modalities: &[&'static str]);
+    fn on_agent_session_ended(&self, session: &str);
 }
 
-static STDIO_OBSERVER: OnceLock<Arc<dyn StdioObserver>> = OnceLock::new();
+static SERVER_OBSERVER: OnceLock<Arc<dyn ServerObserver>> = OnceLock::new();
 
-/// Register the process-wide stdio observer. Registration is intentionally
+/// Register the process-wide server observer. Registration is intentionally
 /// one-shot so a second subsystem cannot replace the privacy policy at runtime.
-pub fn set_stdio_observer(observer: Arc<dyn StdioObserver>) -> bool {
-    STDIO_OBSERVER.set(observer).is_ok()
+pub fn set_server_observer(observer: Arc<dyn ServerObserver>) -> bool {
+    SERVER_OBSERVER.set(observer).is_ok()
 }
 
 /// Coarse duration buckets used by tool-completion observations.
@@ -243,7 +236,9 @@ impl ToolErrorClass {
     /// `None` so the caller picks the generic fallback for its shape.
     pub fn from_wire_code(code: &str) -> Option<Self> {
         Some(match code {
-            "background_unavailable" | "background_occluded" => Self::BackgroundUnavailable,
+            "background_unavailable" | "background_uipi_blocked" | "target_occluded" => {
+                Self::BackgroundUnavailable
+            }
             "permission_denied"
             | "accessibility_permission_denied"
             | "screen_recording_permission_denied"
@@ -267,8 +262,8 @@ impl ToolErrorClass {
             | "target_changed"
             | "desktop_changed"
             | "browser_binding_stale" => Self::TargetStale,
-            "window_target_not_found"
-            | "window_id_not_found"
+            "window_not_found"
+            | "window_pid_mismatch"
             | "window_target_resolution_failed"
             | "ambiguous_window_target" => Self::WindowNotFound,
             "session_not_started"
@@ -418,7 +413,7 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
 /// per-call telemetry one definition without retaining selectors, text, URLs,
 /// or any other tool argument.
 pub fn is_computer_action(tool_name: &str) -> bool {
-    crate::tool::default_capabilities_for(tool_name)
+    crate::wire::default_capabilities_for(tool_name)
         .iter()
         .any(|capability| {
             capability.starts_with("input.pointer.")
@@ -491,14 +486,81 @@ impl ToolObservationTimer {
     }
 }
 
-/// Notify the registered observer about a proxy-path initialize request.
-pub fn observe_proxy_session_started(metadata: InitializeMetadata) {
-    notify_session_started(metadata);
+/// Tell the registered observer about an MCP `initialize` request.
+pub fn observe_session_started(metadata: InitializeMetadata) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_session_started(metadata);
+    }
 }
 
-/// Notify the registered observer about a proxy-path tool result.
-pub fn observe_proxy_tool_completed(outcome: ToolCompletionObservation) {
-    notify_tool_completed(outcome);
+/// Tell the registered observer about one tool result served over `transport`.
+pub fn observe_tool_completed(outcome: ToolCompletionObservation, transport: SessionTransport) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_tool_completed(outcome, transport);
+    }
+}
+
+/// One daemon call inside an agent session, from admission to its result.
+pub struct AgentCall {
+    session: String,
+    modalities: Vec<&'static str>,
+}
+
+impl AgentCall {
+    pub fn begin(
+        session: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+        transport: SessionTransport,
+    ) -> Option<Self> {
+        let observer = SERVER_OBSERVER.get()?;
+        if session.is_empty() || session == "default" {
+            return None;
+        }
+        if tool_name != "end_session" {
+            observer.on_agent_call(session, tool_name == "start_session", transport);
+        }
+        Some(Self {
+            session: session.to_owned(),
+            modalities: tool_modalities(tool_name, args),
+        })
+    }
+
+    pub fn complete(self) {
+        if let Some(observer) = SERVER_OBSERVER.get() {
+            observer.on_agent_call_completed(&self.session, &self.modalities);
+        }
+    }
+}
+
+/// Tell the registered observer that an agent session finished its cleanup.
+pub(crate) fn observe_agent_session_ended(session: &str) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_agent_session_ended(session);
+    }
+}
+
+/// The kinds of surface a call used, as fixed names. Argument values pick a
+/// name and are never part of it.
+fn tool_modalities(tool_name: &str, args: &serde_json::Value) -> Vec<&'static str> {
+    let kind = args["target"]["kind"].as_str().or(args["scope"].as_str());
+    let capture = match (kind, tool_name) {
+        (Some("window"), _) => Some("window"),
+        (Some("desktop"), _) => Some("desktop"),
+        (Some(_), _) => None,
+        _ if args["pid"].is_number() || args["window_id"].is_number() => Some("window"),
+        (_, "get_window_state") => Some("window"),
+        (_, "get_desktop_state") => Some("desktop"),
+        _ => None,
+    };
+    let family = match tool_name {
+        "get_browser_state" | "browser_prepare" | "browser_cdp" => Some("browser"),
+        "set_agent_cursor" | "get_agent_cursor_state" => Some("cursor"),
+        "start_recording" | "stop_recording" => Some("recording"),
+        "set_config" => Some("config_write"),
+        _ => None,
+    };
+    capture.into_iter().chain(family).collect()
 }
 
 /// Build a completion timer from a `tools/call` request while extracting only
@@ -539,18 +601,6 @@ pub fn tool_observation_timer(
         valid_params,
         path,
     ))
-}
-
-fn notify_session_started(metadata: InitializeMetadata) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_session_started(metadata);
-    }
-}
-
-fn notify_tool_completed(outcome: ToolCompletionObservation) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_tool_completed(outcome);
-    }
 }
 
 const MAX_TOOL_NAME_CHARS: usize = 64;
@@ -614,9 +664,8 @@ fn classify_tool_completion(
 
     let output_type = classify_output_type(result);
     let output_size_bucket = result
-        .and_then(serialized_size_without_retaining)
-        .map(size_bucket)
-        .unwrap_or(OutputSizeBucket::Empty);
+        .map(serialized_size)
+        .map_or(OutputSizeBucket::Empty, size_bucket);
 
     ToolCompletionObservation {
         computer_action: is_computer_action(&timer.tool_name),
@@ -653,22 +702,44 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
     ToolRefusalCode::None
 }
 
-fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize> {
-    struct ByteCounter(usize);
-    impl std::io::Write for ByteCounter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+/// Bytes `serde_json` writes for `value`, without writing them. A reply can
+/// carry a multi-megabyte image, so strings are counted, not escaped.
+fn serialized_size(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    /// Brackets and the commas between `items` entries.
+    fn delimiters(items: usize) -> usize {
+        2 + items.saturating_sub(1)
     }
+    match value {
+        Value::String(text) => serialized_str_size(text),
+        Value::Array(items) => {
+            delimiters(items.len()) + items.iter().map(serialized_size).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            let entry = |(key, value): (&String, &Value)| {
+                serialized_str_size(key) + 1 + serialized_size(value)
+            };
+            delimiters(fields.len()) + fields.iter().map(entry).sum::<usize>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.to_string().len(),
+    }
+}
 
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.0)
+fn serialized_str_size(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    // A `u8` tally per chunk, and `|` rather than `||`, let this vectorize.
+    let is_escaped = |&byte: &u8| u8::from((byte < b' ') | (byte == b'"') | (byte == b'\\'));
+    let escaped: usize = bytes
+        .chunks(usize::from(u8::MAX))
+        .map(|chunk| usize::from(chunk.iter().map(is_escaped).sum::<u8>()))
+        .sum();
+    let quoted = bytes.len() + 2 + escaped;
+    if escaped == 0 {
+        return quoted;
+    }
+    // `\n` and its like add one byte, `\u001b` five.
+    let unnamed = |byte: &&u8| **byte < b' ' && !matches!(byte, 8 | b'\t' | b'\n' | 12 | b'\r');
+    quoted + 4 * bytes.iter().filter(unnamed).count()
 }
 
 fn structured_error_class(result: Option<&serde_json::Value>) -> ToolErrorClass {
@@ -757,9 +828,7 @@ fn size_bucket(size: usize) -> OutputSizeBucket {
 }
 
 /// Dispatch one MCP JSON-RPC request against the registry (initialize /
-/// tools/list / tools/call). Shared by the stdio loop above and the
-/// daemon's HTTP transport (`cua-driver`'s `mcp_http`) so both speak the
-/// exact same MCP semantics.
+/// tools/list / tools/call).
 pub async fn handle_request(
     req: Request,
     id: serde_json::Value,
@@ -874,6 +943,15 @@ async fn dispatch_request(
                 // Authorization and dispatch see the integer window id a
                 // decimal-string argument names (#5617).
                 cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+                if !provider.is_known_tool(&call.name) {
+                    return Response::ok(
+                        id,
+                        tool_error_result(
+                            format!("Unknown tool: {}", call.name),
+                            serde_json::json!({"code": "unknown_tool"}),
+                        ),
+                    );
+                }
                 if let Err(error) = authorize_tool_call(&call.name, &call.args) {
                     return Response::ok(
                         id,
@@ -887,41 +965,13 @@ async fn dispatch_request(
                     );
                 }
 
-                if !provider.is_known_tool(&call.name) {
-                    return Response::ok(
-                        id,
-                        tool_error_result(
-                            format!("Unknown tool: {}", call.name),
-                            serde_json::json!({"code": "unknown_tool"}),
-                        ),
-                    );
-                }
-
-                let public_session = call
-                    .args
-                    .get("session")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|session| !session.is_empty())
-                    .map(str::to_owned);
-                if let Some(arguments) = call.args.as_object_mut() {
-                    if let Some(session) = public_session.as_deref().or(transport_session) {
-                        arguments.insert(
-                            "_session_id".to_owned(),
-                            serde_json::Value::String(session.to_owned()),
-                        );
-                    }
-                    if let Some(owner) = transport_session.or(public_session.as_deref()) {
-                        arguments.insert(
-                            "_transport_session_id".to_owned(),
-                            serde_json::Value::String(owner.to_owned()),
-                        );
-                    }
-                }
-
                 // Both arms answer through the shared boundary, so a tool
                 // payload and an invocation failure are held to the same
                 // advertised `outputSchema`.
-                let result = match provider.invoke_tool(&call.name, call.args).await {
+                let result = match provider
+                    .invoke_with_transport(&call.name, call.args, transport_session)
+                    .await
+                {
                     Ok(result) => result,
                     Err(error) => tool_error_result(error, serde_json::json!({"exit_code": 1})),
                 };
@@ -1069,6 +1119,22 @@ mod dispatch_contract_tests {
         );
     }
 
+    #[tokio::test]
+    async fn custom_providers_cannot_run_unreviewed_tools() {
+        let provider = StubProvider(Ok(serde_json::json!({"content": [], "isError": false})));
+        let result = result_of(
+            handle_request_with_transport_session(
+                call_request("echo"),
+                serde_json::json!(1),
+                &provider,
+                "grpc-test",
+            )
+            .await,
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["code"], "permission_denied");
+    }
+
     /// Reverting the boundary call fails this with the bug as the message:
     /// the advertised schema rejects the bare `{"exit_code": 1}` diagnostic.
     #[tokio::test]
@@ -1109,9 +1175,29 @@ mod dispatch_contract_tests {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Mutex;
 
+    #[test]
+    fn the_counted_size_is_the_serialized_size() {
+        let every_ascii: String = (0..=0x7f_u8).map(char::from).collect();
+        for value in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!([[], {}, [null, true, false]]),
+            json!([0, -1, u64::MAX, i64::MIN, 0.5, -0.0, 1e300, 10.0]),
+            json!({"": "", "é\n\"": "日本語 🙂 \u{2028}"}),
+            json!({"content": [{"type": "text", "text": every_ascii}], "isError": false}),
+            json!([every_ascii.repeat(100), "iVBORw0K".repeat(1000)]),
+            json!(["\"".repeat(255), "\"".repeat(256), "\u{1}".repeat(1000)]),
+        ] {
+            assert_eq!(serialized_size(&value), value.to_string().len(), "{value}");
+        }
+    }
+
     struct CapturingProvider {
+        owner: Mutex<Option<String>>,
         arguments: Mutex<Option<serde_json::Value>>,
     }
 
@@ -1134,6 +1220,15 @@ mod observation_tests {
             _name: &str,
             arguments: serde_json::Value,
         ) -> Result<serde_json::Value, String> {
+            self.invoke_with_transport(_name, arguments, None).await
+        }
+        async fn invoke_with_transport(
+            &self,
+            _name: &str,
+            arguments: serde_json::Value,
+            owner: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            *self.owner.lock().unwrap() = owner.map(str::to_owned);
             self.arguments.lock().unwrap().replace(arguments);
             Ok(serde_json::json!({"content": [], "isError": false}))
         }
@@ -1146,6 +1241,7 @@ mod observation_tests {
     #[tokio::test]
     async fn mcp_boundary_replaces_forged_reserved_fields_with_host_evidence() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -1167,14 +1263,19 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "public");
-        assert_eq!(arguments["_transport_session_id"], "public");
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), Some("public"));
+        assert_eq!(provider.owner.lock().unwrap().as_deref(), None);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
     #[tokio::test]
     async fn trusted_transport_boundary_keeps_public_label_separate_from_owner() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -1202,14 +1303,22 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "public");
-        assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), Some("public"));
+        assert_eq!(
+            provider.owner.lock().unwrap().as_deref(),
+            Some("mcp-trusted-lease")
+        );
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
     #[tokio::test]
     async fn trusted_transport_boundary_mints_implicit_identity_from_lease() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -1235,8 +1344,15 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "mcp-trusted-lease");
-        assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), None);
+        assert_eq!(
+            provider.owner.lock().unwrap().as_deref(),
+            Some("mcp-trusted-lease")
+        );
     }
 
     #[test]
@@ -1478,6 +1594,32 @@ mod observation_tests {
     }
 
     #[test]
+    fn modalities_are_fixed_names_picked_by_the_target() {
+        for (tool, args, expected) in [
+            (
+                "click",
+                json!({"target": {"kind": "desktop"}}),
+                vec!["desktop"],
+            ),
+            ("click", json!({"scope": "window"}), vec!["window"]),
+            ("click", json!({"scope": "secret", "pid": 1}), vec![]),
+            ("click", json!({"pid": 1}), vec!["window"]),
+            ("click", json!({"pid": "1"}), vec![]),
+            ("get_desktop_state", json!({}), vec!["desktop"]),
+            (
+                "get_browser_state",
+                json!({"window_id": 7}),
+                vec!["window", "browser"],
+            ),
+            ("start_recording", json!({}), vec!["recording"]),
+            ("set_agent_cursor", json!(null), vec!["cursor"]),
+            ("set_config", json!({"key": "secret"}), vec!["config_write"]),
+        ] {
+            assert_eq!(tool_modalities(tool, &args), expected, "{tool} {args}");
+        }
+    }
+
+    #[test]
     fn tool_timer_retains_no_arguments() {
         let req: Request = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0",
@@ -1522,7 +1664,7 @@ mod observation_tests {
                 ToolErrorClass::AuthorizationRequired,
             ),
             ("stale_element_token", ToolErrorClass::TargetStale),
-            ("window_target_not_found", ToolErrorClass::WindowNotFound),
+            ("window_not_found", ToolErrorClass::WindowNotFound),
             ("session_ended", ToolErrorClass::SessionError),
         ] {
             assert_eq!(

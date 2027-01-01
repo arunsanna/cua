@@ -7,9 +7,8 @@
 use crate::{
     config_file, image_defaults,
     protocol::ToolResult,
-    tool::{ToolDef, ToolRegistry},
-    tool_args::ArgsExt,
     walk_defaults::{self, WalkLimits},
+    wire::{ToolDef, Wire},
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -17,23 +16,50 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+const DIMENSION_KEY: &str = "max_image_dimension";
+
 #[derive(Clone)]
 pub struct DriverConfig {
     /// Long edge cap in pixels. Zero leaves the image at native size.
     pub max_image_dimension: u32,
+    /// The platform's own cap, used while none is saved.
+    default_dimension: u32,
 }
 
 impl DriverConfig {
     pub fn load(limits: WalkLimits, default_dimension: u32) -> Self {
         walk_defaults::load_active(limits);
-        let max_image_dimension = config_file::read_config_value("max_image_dimension")
+        let max_image_dimension = config_file::read_config_value(DIMENSION_KEY)
             .and_then(|v| v.as_u64())
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(default_dimension);
         Self {
             max_image_dimension,
+            default_dimension,
         }
     }
+}
+
+/// The cap a `set_config` call asks for. The inner `None` is "default", which
+/// clears the saved cap as it does for the other settings.
+fn requested_dimension(args: &Value) -> Result<Option<Option<u32>>, String> {
+    let Some(value) = args.get(DIMENSION_KEY) else {
+        return Ok(None);
+    };
+    if value == "default" {
+        return Ok(Some(None));
+    }
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|n| Some(Some(n)))
+        .ok_or_else(|| {
+            format!(
+                "{DIMENSION_KEY} must be a whole number from 0 (native size) to {}, or default; \
+                 got {value}",
+                u32::MAX
+            )
+        })
 }
 
 /// Session-scoped screenshot overrides on hosts that support them. The public
@@ -79,7 +105,7 @@ pub trait CursorDefaults: Send + Sync {
     ) -> Result<(), String>;
 }
 
-struct Settings {
+pub(crate) struct Settings {
     config: Arc<RwLock<DriverConfig>>,
     sessions: Option<Arc<SessionConfigRegistry>>,
     limits: WalkLimits,
@@ -88,7 +114,7 @@ struct Settings {
 }
 
 pub fn register(
-    registry: &mut ToolRegistry,
+    registry: &mut Wire,
     config: Arc<RwLock<DriverConfig>>,
     sessions: Option<Arc<SessionConfigRegistry>>,
     limits: WalkLimits,
@@ -123,14 +149,8 @@ pub fn register(
             name: "set_config".into(),
             description: "Update driver configuration. Changes to max_image_dimension take effect immediately.\n\n\
                 Pass each setting as its own field, e.g. `{\"max_image_dimension\": 0}`.\n\n\
-                `cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` \
-                (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. \
-                `cursor.motion: \"default\"` clears every saved cursor motion default.\n\n\
-                `cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge \
-                for every cursor at once.\n\n\
-                `cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are \
-                `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, \
-                `off` or `default`. All apply to every cursor at once.\n\n\
+                `cursor.badges` (`minimal` default, `verbose`, or `off`) sets when agent \
+                cursors show their session name, for every cursor at once.\n\n\
                 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` \
                 (1 or more), or `0` to clear, are saved defaults for `get_window_state` \
                 reads that omit the argument and pass no `query` or `full_output`. A per-call \
@@ -139,18 +159,13 @@ pub fn register(
             read_only: false, destructive: false, idempotent: true, open_world: false,
         },
     ] {
-        let settings = settings.clone();
-        let read_only = def.read_only;
-        registry.register_handler(def, move |args| std::future::ready(settings.invoke(&args, read_only)));
+        registry.describe(def);
     }
+    registry.settings = Some(settings);
 }
-
 impl Settings {
-    fn invoke(&self, args: &Value, read_only: bool) -> ToolResult {
-        let session = self
-            .sessions
-            .as_deref()
-            .zip(args.get("_session_id").and_then(Value::as_str));
+    pub(crate) fn invoke(&self, args: &Value, read_only: bool, id: Option<&str>) -> ToolResult {
+        let session = self.sessions.as_deref().zip(id);
         let message = if read_only {
             "Driver configuration".to_owned()
         } else {
@@ -186,13 +201,7 @@ impl Settings {
         args: &Value,
         session: Option<(&SessionConfigRegistry, &str)>,
     ) -> Result<String, String> {
-        let dimension = args
-            .opt_u64("max_image_dimension")
-            .map(|dim| {
-                u32::try_from(dim)
-                    .map_err(|_| format!("max_image_dimension {dim} exceeds u32::MAX"))
-            })
-            .transpose()?;
+        let dimension = requested_dimension(args)?;
         walk_defaults::check_config_args(args, self.limits)?;
         image_defaults::check_config_args(args)?;
         let mut saved = Vec::new();
@@ -207,19 +216,34 @@ impl Settings {
         if !immediate.is_empty() {
             parts.push(format!("{} (applies now)", immediate.join(", ")));
         }
-        if let Some(dim) = dimension {
+        if let Some(requested) = dimension {
+            let shown = requested.map_or("default".to_owned(), |dim| dim.to_string());
             if let Some((sessions, id)) = session {
-                sessions.set(id, dim);
+                match requested {
+                    Some(dim) => sessions.set(id, dim),
+                    None => sessions.clear(id),
+                }
                 parts.push(format!(
-                    "max_image_dimension={dim} (session-scoped; persisted default unchanged)"
+                    "{DIMENSION_KEY}={shown} (session-scoped; persisted default unchanged)"
                 ));
             } else {
-                let mut cfg = self.config.write().unwrap();
-                cfg.max_image_dimension = dim;
-                if let Err(e) = config_file::write_config_key("max_image_dimension", dim.into()) {
-                    tracing::warn!("set_config: failed to persist max_image_dimension: {e}");
+                {
+                    let mut config = self.config.write().unwrap();
+                    config.max_image_dimension = requested.unwrap_or(config.default_dimension);
                 }
-                parts.push(format!("max_image_dimension={dim}"));
+                let saved = config_file::update(|config| {
+                    match requested {
+                        Some(dim) => config.insert(DIMENSION_KEY.into(), dim.into()),
+                        None => config.remove(DIMENSION_KEY),
+                    };
+                });
+                parts.push(match saved {
+                    Ok(()) => format!("{DIMENSION_KEY}={shown}"),
+                    Err(error) => {
+                        tracing::warn!("set_config: failed to persist {DIMENSION_KEY}: {error}");
+                        format!("{DIMENSION_KEY}={shown} (applies until restart; {error})")
+                    }
+                });
             }
         }
         Ok(if parts.is_empty() {
@@ -239,6 +263,7 @@ mod tests {
         let registry = SessionConfigRegistry::default();
         let global = DriverConfig {
             max_image_dimension: 1366,
+            default_dimension: 1366,
         };
         let dimension = |id| registry.effective_max_image_dimension(id, &global);
         let id = "config-override-test";
@@ -250,5 +275,57 @@ mod tests {
         registry.clear(id);
         registry.set(id, 800);
         assert_eq!(dimension(Some(id)), 1366);
+    }
+
+    struct NoCursor;
+    impl CursorDefaults for NoCursor {
+        fn properties(&self) -> Map<String, Value> {
+            Map::new()
+        }
+        fn saved(&self) -> Value {
+            Value::Null
+        }
+        fn apply(&self, _: &Value, _: &mut Vec<String>, _: &mut Vec<String>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A session's cap is never saved, so this leaves the user's file alone.
+    #[test]
+    fn a_session_cap_is_refused_when_unreadable_and_cleared_by_default() {
+        let settings = Settings {
+            config: Arc::new(RwLock::new(DriverConfig {
+                max_image_dimension: 900,
+                default_dimension: 1366,
+            })),
+            sessions: Some(Arc::default()),
+            limits: WalkLimits {
+                max_elements: 2000,
+                max_depth: None,
+            },
+            cursor: Box::new(NoCursor),
+            enabled: Box::new(|_| false),
+        };
+        let set = |value: Value| {
+            let args = json!({ DIMENSION_KEY: value });
+            settings.invoke(&args, false, Some("config-session-cap-test"))
+        };
+        let cap = |result: &ToolResult| {
+            result.structured_content.as_ref().unwrap()[DIMENSION_KEY].clone()
+        };
+        assert_eq!(cap(&set(json!(400))), 400);
+        for value in [
+            json!(-1),
+            json!(1.5),
+            json!(1u64 << 32),
+            json!("x"),
+            json!(null),
+        ] {
+            assert_eq!(set(value.clone()).is_error, Some(true), "{value}");
+        }
+        let read = settings.invoke(&json!({}), true, Some("config-session-cap-test"));
+        assert_eq!(cap(&read), 400);
+        // The user's saved cap, not the built-in one.
+        assert_eq!(cap(&set(json!("default"))), 900);
     }
 }
