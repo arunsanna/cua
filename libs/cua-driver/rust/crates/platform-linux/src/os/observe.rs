@@ -235,6 +235,7 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AtspiSnapshot> {
         text: std::mem::take(&mut tree.text),
         complete: tree.trusted && !tree.truncated,
         page_pending: tree.web_content_pending,
+        page_empty: false,
         source: TreeSource::Process(ProcessTree {
             trusted: tree.trusted,
             window_scoped: tree.window_scoped,

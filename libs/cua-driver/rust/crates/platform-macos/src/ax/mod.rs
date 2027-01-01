@@ -34,6 +34,7 @@ pub mod responsiveness;
 mod row_tests;
 pub mod snapshot;
 pub mod tree;
+pub(crate) mod web_area;
 pub(crate) mod web_effect;
 pub(crate) mod web_popup;
 pub mod window_scope;

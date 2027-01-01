@@ -16,7 +16,7 @@ use crate::{
             walk_tree_reaching, AXEnumerationSummary, AXNode, WalkPacing, DEFAULT_MAX_DEPTH,
             DEFAULT_MAX_ELEMENTS,
         },
-        WindowScope,
+        web_area, WindowScope,
     },
     windows::{
         describe_window_coalesced, invalidate_window_description, on_current_space_for_description,
@@ -164,6 +164,7 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
             seen,
         },
     };
+    let page_empty = web_area::page_is_empty(&tree, walk.query.as_deref());
     let page = tree.nodes.iter().any(AXNode::is_page_content);
     if page {
         web_content_seen(pid);
@@ -174,6 +175,7 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
         walk: tree.walk,
         complete: !tree.truncated,
         page_pending: matched && !page && web_content_pending(pid),
+        page_empty,
         source: TreeSource::App {
             scope,
             launch_wait: Duration::from_millis(tree.launch_wait_ms),

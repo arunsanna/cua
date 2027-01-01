@@ -95,6 +95,7 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
         walk: budget.outcome(),
         complete: tree.elements_complete,
         page_pending: false,
+        page_empty: false,
         source: TreeSource::Window {
             barred: tree.barred,
             legacy: msaa,

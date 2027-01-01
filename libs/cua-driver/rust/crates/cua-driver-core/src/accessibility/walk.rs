@@ -11,7 +11,7 @@ use crate::walk_budget::WalkBudget;
 /// no logical depth. A reader with no separate raw cap uses the default.
 pub struct Walk<'a, N, const RAW_LIMIT: usize = { usize::MAX }> {
     pub budget: &'a mut WalkBudget,
-    max_depth: usize,
+    pub max_depth: usize,
     pub complete: bool,
     pub nodes: Vec<N>,
     pub lines: Vec<(usize, RowText)>,

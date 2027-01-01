@@ -59,6 +59,7 @@ pub(crate) struct Desktop {
     walks: Mutex<Vec<u64>>,
     walk_time: Duration,
     page_pending: bool,
+    page_empty: bool,
     bound: bool,
     /// Both halves of a read wait here for each other.
     together: Option<Barrier>,
@@ -87,6 +88,7 @@ impl Default for Desktop {
             walks: Mutex::default(),
             walk_time: Duration::ZERO,
             page_pending: false,
+            page_empty: false,
             bound: true,
             together: None,
             acts: Default::default(),
@@ -201,6 +203,7 @@ impl<const OS: char> Os for Fake<OS> {
             },
             complete: true,
             page_pending: self.0.page_pending,
+            page_empty: self.0.page_empty,
             source: source(Self::PLATFORM),
         }
     }
@@ -674,6 +677,30 @@ fn each_platform_keeps_its_response_layout() {
         OVERLAY_NOTE,
     ];
     assert_eq!(read_twice::<WINDOWS>(), windows);
+}
+
+/// A page that is still to come explains an empty one (arunsanna/cua#11).
+#[test]
+fn an_empty_page_is_named_unless_it_is_still_to_come() {
+    use crate::window_inspection::{EMPTY_WEB_AREA_FIELD, EMPTY_WEB_AREA_NOTE};
+    for (page_pending, page_empty, named) in [
+        (false, true, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let os = Fake::<MACOS>::on(Desktop {
+            page_pending,
+            page_empty,
+            ..Desktop::default()
+        });
+        let response = os.answer(json!({"full_output": true}));
+        let note = &response["structuredContent"][EMPTY_WEB_AREA_FIELD];
+        assert_eq!(note.as_str(), named.then_some(EMPTY_WEB_AREA_NOTE));
+        let said = parts(&response)
+            .iter()
+            .any(|part| part == EMPTY_WEB_AREA_NOTE);
+        assert_eq!(said, named);
+    }
 }
 
 #[test]

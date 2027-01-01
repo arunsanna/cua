@@ -739,6 +739,7 @@ fn finish<B: Os>(
             walk,
             complete,
             page_pending,
+            page_empty,
             source,
             ..
         } = w.tree;
@@ -749,6 +750,7 @@ fn finish<B: Os>(
                 walk,
                 complete,
                 page_pending,
+                page_empty,
                 source,
                 snapshot: None,
             },

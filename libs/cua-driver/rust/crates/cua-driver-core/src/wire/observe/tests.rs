@@ -27,6 +27,7 @@ fn read(buttons: usize, stop: Option<WalkStop>, source: TreeSource) -> RawTree<(
         },
         complete: true,
         page_pending: false,
+        page_empty: false,
         source,
     }
 }

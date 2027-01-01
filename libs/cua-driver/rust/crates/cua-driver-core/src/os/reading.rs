@@ -135,6 +135,8 @@ pub struct RawTree<S> {
     pub complete: bool,
     /// A browser has not published its page yet.
     pub page_pending: bool,
+    /// The walk read the whole page of a browser, and it holds nothing.
+    pub page_empty: bool,
     pub source: TreeSource,
 }
 

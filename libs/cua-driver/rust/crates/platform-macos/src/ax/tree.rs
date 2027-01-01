@@ -25,11 +25,13 @@ use super::responsiveness::{
     apply_messaging_timeout, clamped_timeout_seconds, classify_ipc_error, AxIpcStop,
     ElementTimeoutReset, MIN_AX_MESSAGING_TIMEOUT_SECONDS,
 };
+use super::web_area::WebAreaWatch;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, SiblingShares, Walk};
 use cua_driver_core::accessibility::{Frame, Node, RowNote, TreeText};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
+use cua_driver_core::window_inspection::WebAreaObservation;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -363,6 +365,9 @@ pub struct TreeWalkResult {
     /// application's top level (issue #4039). Diagnostic only: the walk
     /// stays empty.
     pub ax_enumeration: Option<AXEnumerationSummary>,
+    /// One entry per outermost web-document root the walk reached, in walk
+    /// order (see [`super::web_area`]).
+    pub web_areas: Vec<WebAreaObservation>,
     /// Elapsed milliseconds spent waiting for a launching application to
     /// answer accessibility (`0` when resolved without waiting on launch).
     pub launch_wait_ms: u64,
@@ -382,6 +387,7 @@ impl TreeWalkResult {
             walk,
             window_scope,
             ax_enumeration: None,
+            web_areas: Vec::new(),
             launch_wait_ms,
         }
     }
@@ -551,6 +557,7 @@ pub(crate) fn walk_tree_reaching(
     let mut tree;
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
+    let mut web_areas: Vec<WebAreaObservation> = Vec::new();
     let launch_wait_ms;
     let mut rows_out_of_view = 0;
 
@@ -876,6 +883,7 @@ pub(crate) fn walk_tree_reaching(
                 every_row,
                 walk_deadline,
                 &mut rows_out_of_view,
+                &mut web_areas,
             );
         }
     }
@@ -890,6 +898,7 @@ pub(crate) fn walk_tree_reaching(
         walk,
         window_scope,
         ax_enumeration,
+        web_areas,
         launch_wait_ms,
     }
 }
@@ -1552,6 +1561,7 @@ unsafe fn walk_element(
     every_row: bool,
     walk_deadline: Option<Instant>,
     rows_out_of_view: &mut usize,
+    web_areas: &mut Vec<WebAreaObservation>,
 ) {
     if !enter_walk_node(tree, depth, walk_depth, walk_deadline, Instant::now()) {
         return;
@@ -1674,6 +1684,10 @@ unsafe fn walk_element(
         }
     };
     drop(timeout_reset);
+    // Only the outermost web-document root is observed; an iframe's document
+    // is part of its subtree.
+    let watch = super::web_area::is_outermost_web_root(in_web_content, next_in_web_content)
+        .then(|| WebAreaWatch::start(tree.nodes.len(), &mut tree.complete));
     let shares = SiblingShares::reserve(tree.budget, next_in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         tree.budget.release(shares.of(position));
@@ -1689,7 +1703,16 @@ unsafe fn walk_element(
             every_row,
             walk_deadline,
             rows_out_of_view,
+            web_areas,
         );
+    }
+    if let Some(watch) = watch {
+        web_areas.push(watch.finish(
+            tree.nodes.len(),
+            &mut tree.complete,
+            next_walk_depth,
+            tree.max_depth,
+        ));
     }
 }
 

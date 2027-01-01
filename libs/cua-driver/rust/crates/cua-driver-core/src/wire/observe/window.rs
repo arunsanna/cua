@@ -18,6 +18,7 @@ use crate::{
     },
     protocol::Content,
     walk_budget::{WalkOutcome, WalkStop},
+    window_inspection::{EMPTY_WEB_AREA_FIELD, EMPTY_WEB_AREA_NOTE},
     window_state_view,
 };
 use cua_driver_contract::Platform;
@@ -63,6 +64,7 @@ pub(crate) fn silent_tree<S>(
         },
         complete: false,
         page_pending: false,
+        page_empty: false,
         source,
     }
 }
@@ -160,6 +162,9 @@ impl ResponseParts<'_> {
         if tree.page_pending {
             self.structured["web_content_pending"] = json!(PAGE_PENDING);
             self.content.push(Content::text(PAGE_PENDING));
+        } else if tree.page_empty {
+            self.structured[EMPTY_WEB_AREA_FIELD] = json!(EMPTY_WEB_AREA_NOTE);
+            self.content.push(Content::text(EMPTY_WEB_AREA_NOTE));
         }
         rows.publish(self.structured, self.platform, markdown, tree.complete);
         Some(focus)

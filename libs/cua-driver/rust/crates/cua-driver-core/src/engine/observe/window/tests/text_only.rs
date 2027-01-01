@@ -81,6 +81,7 @@ fn read(
                 },
                 complete: false,
                 page_pending: false,
+                page_empty: false,
                 source: source(platform),
             },
             bound: true,
